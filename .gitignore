@@ -1,0 +1,32 @@
+# Сборка и бинарники
+dist/
+release/
+build/
+target/
+rust/**/target/
+*.o
+*.obj
+*.exe
+*.dll
+*.pdb
+*.log
+*.tmp
+
+# Flutter и Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/coverage/
+app.*.symbols
+app.*.map.json
+
+# IDE и ОС
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+Thumbs.db

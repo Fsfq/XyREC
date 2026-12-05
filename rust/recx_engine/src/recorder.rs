@@ -1,0 +1,1450 @@
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+type ScreenshotReq = Arc<Mutex<Option<(PathBuf, SyncSender<Result<(), String>>)>>>;
+
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, GetCurrentThread, SetThreadPriority, SetWaitableTimer,
+    WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+    THREAD_PRIORITY_ABOVE_NORMAL, TIMER_ALL_ACCESS,
+};
+use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+use crate::audio::{AudioEngine, CHUNK_SAMPLES_20MS};
+use crate::capture::WgcCapture;
+use crate::d3d::{
+    blt_convert, compute_output_size, compute_preview_size, compute_preview_size_for,
+    readback_bgra_tight, readback_bgra_to_rgba, save_bgra_texture_to_png, D3dContext,
+    GpuVideoConverter,
+};
+use crate::encoder::{Mp4Encoder, VideoInputPath, WavWriter};
+use crate::hotkeys::HotkeyListener;
+use crate::library::{
+    apply_exclude_from_capture, disk_free_gb, generate_output_path, load_config, process_ram_mb,
+    save_config, CpuMeter,
+};
+use crate::types::{
+    AudioOnlyFormat, CaptureMode, ColorRange, PreviewQuality, RecorderState, RecordingConfig,
+    ResolutionPreset, TelemetrySnapshot,
+};
+
+pub type PreviewNotifyFn = extern "C" fn(user_data: *mut c_void);
+
+pub struct PreviewFrameStore {
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    notify_fn: Option<PreviewNotifyFn>,
+    notify_ctx: usize,
+}
+
+impl Default for PreviewFrameStore {
+    fn default() -> Self {
+        Self {
+            rgba: Vec::new(),
+            width: 0,
+            height: 0,
+            notify_fn: None,
+            notify_ctx: 0,
+        }
+    }
+}
+
+impl PreviewFrameStore {
+    fn update(&mut self, width: u32, height: u32, src: &[u8]) -> Option<(PreviewNotifyFn, usize)> {
+        if self.rgba.len() != src.len() {
+            self.rgba.resize(src.len(), 255);
+        }
+        self.rgba.copy_from_slice(src);
+        self.width = width;
+        self.height = height;
+        self.notify_target()
+    }
+
+    fn notify_target(&self) -> Option<(PreviewNotifyFn, usize)> {
+        if self.width > 0 && self.height > 0 && !self.rgba.is_empty() {
+            self.notify_fn.map(|cb| (cb, self.notify_ctx))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_callback(&mut self, cb: Option<PreviewNotifyFn>, ctx: *mut c_void) {
+        self.notify_fn = cb;
+        self.notify_ctx = ctx as usize;
+    }
+
+    pub fn copy_rgba(
+        &self,
+        dst_buf: *mut u8,
+        dst_cap: usize,
+        out_w: *mut u32,
+        out_h: *mut u32,
+    ) -> i32 {
+        if self.width == 0 || self.height == 0 || self.rgba.is_empty() {
+            return 0;
+        }
+        unsafe {
+            if !out_w.is_null() {
+                *out_w = self.width;
+            }
+            if !out_h.is_null() {
+                *out_h = self.height;
+            }
+            if dst_buf.is_null() || dst_cap < self.rgba.len() {
+                return -(self.rgba.len() as i32);
+            }
+            std::ptr::copy_nonoverlapping(self.rgba.as_ptr(), dst_buf, self.rgba.len());
+        }
+        1
+    }
+}
+
+struct RecordingClock {
+    start: Instant,
+    paused_total: Duration,
+    pause_started: Option<Instant>,
+}
+
+impl RecordingClock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            paused_total: Duration::ZERO,
+            pause_started: None,
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        match (paused, self.pause_started) {
+            (true, None) => self.pause_started = Some(Instant::now()),
+            (false, Some(ps)) => {
+                self.paused_total += ps.elapsed();
+                self.pause_started = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        let now = self.pause_started.unwrap_or_else(Instant::now);
+        now.saturating_duration_since(self.start)
+            .saturating_sub(self.paused_total)
+    }
+
+    fn elapsed_hns(&self) -> i64 {
+        (self.elapsed().as_nanos() / 100) as i64
+    }
+}
+
+struct HighResTimer {
+    handle: Option<HANDLE>,
+}
+
+impl HighResTimer {
+    fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .ok()
+        };
+        Self { handle }
+    }
+
+    fn sleep_hns(&self, hns: i64) {
+        if hns <= 0 {
+            return;
+        }
+        if let Some(h) = self.handle {
+            let due = -hns;
+            unsafe {
+                if SetWaitableTimer(h, &due, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(h, INFINITE);
+                    return;
+                }
+            }
+        }
+        let micros = (hns / 10).max(1) as u64;
+        thread::sleep(Duration::from_micros(micros));
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+struct SharedMetrics {
+    state: AtomicU8,
+    elapsed_ms: AtomicU64,
+    encoded_frames: AtomicU64,
+    dropped_frames: AtomicU64,
+    current_fps_bits: AtomicU32,
+    file_size_bytes: AtomicU64,
+    video_width: AtomicU32,
+    video_height: AtomicU32,
+    system_peak_bits: AtomicU32,
+    mic_peak_bits: AtomicU32,
+    preview_active: AtomicBool,
+    preview_width: AtomicU32,
+    preview_height: AtomicU32,
+    output_path: Mutex<String>,
+    encoder_label: Mutex<String>,
+    last_error: Mutex<String>,
+}
+
+impl SharedMetrics {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::state_to_u8(RecorderState::Idle)),
+            elapsed_ms: AtomicU64::new(0),
+            encoded_frames: AtomicU64::new(0),
+            dropped_frames: AtomicU64::new(0),
+            current_fps_bits: AtomicU32::new(0.0f32.to_bits()),
+            file_size_bytes: AtomicU64::new(0),
+            video_width: AtomicU32::new(0),
+            video_height: AtomicU32::new(0),
+            system_peak_bits: AtomicU32::new(0.0f32.to_bits()),
+            mic_peak_bits: AtomicU32::new(0.0f32.to_bits()),
+            preview_active: AtomicBool::new(false),
+            preview_width: AtomicU32::new(0),
+            preview_height: AtomicU32::new(0),
+            output_path: Mutex::new(String::new()),
+            encoder_label: Mutex::new(String::new()),
+            last_error: Mutex::new(String::new()),
+        }
+    }
+
+    fn state_to_u8(s: RecorderState) -> u8 {
+        match s {
+            RecorderState::Idle => 0,
+            RecorderState::Starting => 1,
+            RecorderState::Recording => 2,
+            RecorderState::Paused => 3,
+            RecorderState::Stopping => 4,
+            RecorderState::Error => 5,
+        }
+    }
+
+    fn get_state(&self) -> RecorderState {
+        match self.state.load(Ordering::Acquire) {
+            1 => RecorderState::Starting,
+            2 => RecorderState::Recording,
+            3 => RecorderState::Paused,
+            4 => RecorderState::Stopping,
+            5 => RecorderState::Error,
+            _ => RecorderState::Idle,
+        }
+    }
+
+    fn set_state(&self, s: RecorderState) {
+        self.state.store(Self::state_to_u8(s), Ordering::Release);
+    }
+
+    fn set_error(&self, msg: String) {
+        if let Ok(mut e) = self.last_error.lock() {
+            *e = msg;
+        }
+        self.set_state(RecorderState::Error);
+    }
+}
+
+struct ActiveRecording {
+    stop_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    screenshot_req: ScreenshotReq,
+    audio_volumes: Arc<Mutex<(f32, f32)>>,
+    join: Option<JoinHandle<()>>,
+}
+
+struct PreviewWorker {
+    stop_flag: Arc<AtomicBool>,
+    screenshot_req: ScreenshotReq,
+    join: Option<JoinHandle<()>>,
+    mode: CaptureMode,
+    target_id: i64,
+    capture_cursor: bool,
+    borderless: bool,
+    preview_quality: PreviewQuality,
+    resolution: ResolutionPreset,
+    color_range: ColorRange,
+    gpu_index: i32,
+}
+
+pub struct RecXController {
+    config: RecordingConfig,
+    metrics: Arc<SharedMetrics>,
+    preview_store: Arc<Mutex<PreviewFrameStore>>,
+    preview_enabled: Arc<AtomicBool>,
+    window_visible: Arc<AtomicBool>,
+    host_hwnd: AtomicI64,
+    texture_id: AtomicI64,
+    active_recording: Option<ActiveRecording>,
+    preview_worker: Option<PreviewWorker>,
+    idle_audio: Option<AudioEngine>,
+    idle_audio_sig: (bool, bool, String, String),
+    hotkeys: HotkeyListener,
+    cpu_meter: CpuMeter,
+    last_cpu_pct: f32,
+}
+
+impl RecXController {
+    pub fn new(preview_store: Arc<Mutex<PreviewFrameStore>>) -> Self {
+        let config = load_config();
+        let metrics = Arc::new(SharedMetrics::new());
+        let hotkeys = HotkeyListener::start();
+        let mut ctrl = Self {
+            config,
+            metrics,
+            preview_store,
+            preview_enabled: Arc::new(AtomicBool::new(true)),
+            window_visible: Arc::new(AtomicBool::new(true)),
+            host_hwnd: AtomicI64::new(0),
+            texture_id: AtomicI64::new(-1),
+            active_recording: None,
+            preview_worker: None,
+            idle_audio: None,
+            idle_audio_sig: (false, false, String::new(), String::new()),
+            hotkeys,
+            cpu_meter: CpuMeter::new(),
+            last_cpu_pct: 0.0,
+        };
+        ctrl.sync_idle_audio();
+        ctrl.sync_preview_worker();
+        ctrl
+    }
+
+    pub fn set_host_hwnd(&self, hwnd: i64) {
+        self.host_hwnd.store(hwnd, Ordering::Release);
+        apply_exclude_from_capture(hwnd, self.config.exclude_from_capture);
+    }
+
+    pub fn host_hwnd(&self) -> i64 {
+        self.host_hwnd.load(Ordering::Acquire)
+    }
+
+    pub fn set_texture_id(&self, id: i64) {
+        self.texture_id.store(id, Ordering::Release);
+    }
+
+    pub fn texture_id(&self) -> i64 {
+        self.texture_id.load(Ordering::Acquire)
+    }
+
+    pub fn config(&self) -> &RecordingConfig {
+        &self.config
+    }
+
+    pub fn close_to_tray(&self) -> bool {
+        self.config.close_to_tray
+    }
+
+    pub fn update_config(&mut self, mut new_cfg: RecordingConfig) {
+        if new_cfg.output_dir.trim().is_empty() {
+            new_cfg.output_dir = self.config.output_dir.clone();
+        }
+        new_cfg.fps = match new_cfg.fps {
+            0..=37 => 30,
+            38..=90 => 60,
+            _ => 120,
+        };
+        new_cfg.bitrate_kbps = new_cfg.bitrate_kbps.clamp(2_000, 100_000);
+        new_cfg.system_volume = new_cfg.system_volume.clamp(0.0, 2.0);
+        new_cfg.mic_volume = new_cfg.mic_volume.clamp(0.0, 2.0);
+
+        save_config(&new_cfg);
+        apply_exclude_from_capture(self.host_hwnd(), new_cfg.exclude_from_capture);
+        self.config = new_cfg;
+
+        if let Some(ref rec) = self.active_recording {
+            if let Ok(mut vols) = rec.audio_volumes.lock() {
+                *vols = (self.config.system_volume, self.config.mic_volume);
+            }
+        } else {
+            self.sync_idle_audio();
+            self.sync_preview_worker();
+        }
+    }
+
+    pub fn set_preview_enabled(&mut self, enabled: bool) {
+        self.preview_enabled.store(enabled, Ordering::Release);
+        if self.active_recording.is_none() {
+            self.sync_preview_worker();
+        }
+    }
+
+    pub fn set_window_visible(&mut self, visible: bool) {
+        self.window_visible.store(visible, Ordering::Release);
+        if self.active_recording.is_none() {
+            self.sync_preview_worker();
+        }
+    }
+
+    fn sync_idle_audio(&mut self) {
+        if self.active_recording.is_some() {
+            return;
+        }
+        let sig = (
+            self.config.record_system_audio,
+            self.config.record_mic,
+            self.config.system_audio_device_id.clone(),
+            self.config.mic_device_id.clone(),
+        );
+        if self.idle_audio.is_some() && self.idle_audio_sig == sig {
+            if let Some(ref eng) = self.idle_audio {
+                eng.set_volumes(self.config.system_volume, self.config.mic_volume);
+            }
+            return;
+        }
+        if let Some(mut old) = self.idle_audio.take() {
+            old.stop();
+        }
+        self.idle_audio_sig = sig;
+        if self.config.record_system_audio || self.config.record_mic {
+            self.idle_audio = Some(AudioEngine::start(
+                self.config.record_system_audio,
+                self.config.record_mic,
+                self.config.system_audio_device_id.clone(),
+                self.config.mic_device_id.clone(),
+                self.config.system_volume,
+                self.config.mic_volume,
+            ));
+        }
+    }
+
+    fn stop_preview_worker(&mut self) {
+        if let Some(mut pw) = self.preview_worker.take() {
+            pw.stop_flag.store(true, Ordering::Release);
+            if let Some(j) = pw.join.take() {
+                // Фоновая очистка
+                thread::spawn(move || {
+                    let _ = j.join();
+                });
+            }
+        }
+        self.metrics.preview_active.store(false, Ordering::Release);
+    }
+
+    fn sync_preview_worker(&mut self) {
+        if self.active_recording.is_some() {
+            return;
+        }
+        let want_preview = self.preview_enabled.load(Ordering::Acquire)
+            && self.window_visible.load(Ordering::Acquire)
+            && self.config.mode != CaptureMode::AudioOnly;
+
+        if !want_preview {
+            self.stop_preview_worker();
+            return;
+        }
+
+        if let Some(ref pw) = self.preview_worker {
+            if pw.mode == self.config.mode
+                && pw.target_id == self.config.target_id
+                && pw.capture_cursor == self.config.capture_cursor
+                && pw.borderless == self.config.borderless_capture
+                && pw.preview_quality == self.config.preview_quality
+                && pw.resolution == self.config.resolution
+                && pw.color_range == self.config.color_range
+                && pw.gpu_index == self.config.gpu_index
+            {
+                return;
+            }
+        }
+
+        self.stop_preview_worker();
+
+        let mode = self.config.mode;
+        let target_id = self.config.target_id;
+        let capture_cursor = self.config.capture_cursor;
+        let borderless = self.config.borderless_capture;
+        let preview_quality = self.config.preview_quality;
+        let resolution = self.config.resolution;
+        let color_range = self.config.color_range;
+        let gpu_index = self.config.gpu_index;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let screenshot_req: ScreenshotReq = Arc::new(Mutex::new(None));
+
+        let sf = Arc::clone(&stop_flag);
+        let sc_req = Arc::clone(&screenshot_req);
+        let store = Arc::clone(&self.preview_store);
+        let metrics = Arc::clone(&self.metrics);
+
+        let join = thread::spawn(move || {
+            run_idle_preview_thread(
+                mode,
+                target_id,
+                capture_cursor,
+                borderless,
+                preview_quality,
+                resolution,
+                color_range,
+                gpu_index,
+                sf,
+                sc_req,
+                store,
+                metrics,
+            );
+        });
+
+        self.preview_worker = Some(PreviewWorker {
+            stop_flag,
+            screenshot_req,
+            join: Some(join),
+            mode,
+            target_id,
+            capture_cursor,
+            borderless,
+            preview_quality,
+            resolution,
+            color_range,
+            gpu_index,
+        });
+    }
+
+    pub fn start_recording(&mut self) -> Result<String, String> {
+        self.reap_finished_recording();
+        if self.active_recording.is_some() {
+            return Err("Запись уже идёт".to_string());
+        }
+
+        self.stop_preview_worker();
+        if let Some(mut idle) = self.idle_audio.take() {
+            idle.stop();
+        }
+
+        let cfg = self.config.clone();
+        let (prefix, ext) = match cfg.mode {
+            CaptureMode::AudioOnly => match cfg.audio_only_format {
+                AudioOnlyFormat::M4a => ("XyREC_Audio", "m4a"),
+                AudioOnlyFormat::Wav => ("XyREC_Audio", "wav"),
+            },
+            _ => ("XyREC", "mp4"),
+        };
+        let output_path = generate_output_path(&cfg.output_dir, prefix, ext);
+        let output_str = output_path.to_string_lossy().to_string();
+
+        self.metrics.set_state(RecorderState::Starting);
+        self.metrics.elapsed_ms.store(0, Ordering::Release);
+        self.metrics.encoded_frames.store(0, Ordering::Release);
+        self.metrics.dropped_frames.store(0, Ordering::Release);
+        self.metrics
+            .current_fps_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        self.metrics.file_size_bytes.store(0, Ordering::Release);
+        if let Ok(mut op) = self.metrics.output_path.lock() {
+            *op = output_str.clone();
+        }
+        if let Ok(mut err) = self.metrics.last_error.lock() {
+            err.clear();
+        }
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let pause_flag = Arc::new(AtomicBool::new(false));
+        let screenshot_req: ScreenshotReq = Arc::new(Mutex::new(None));
+        let audio_volumes = Arc::new(Mutex::new((cfg.system_volume, cfg.mic_volume)));
+
+        let sf = Arc::clone(&stop_flag);
+        let pf = Arc::clone(&pause_flag);
+        let sc = Arc::clone(&screenshot_req);
+        let av = Arc::clone(&audio_volumes);
+        let metrics = Arc::clone(&self.metrics);
+        let preview_store = Arc::clone(&self.preview_store);
+        let preview_enabled = Arc::clone(&self.preview_enabled);
+        let window_visible = Arc::clone(&self.window_visible);
+        let out_clone = output_path.clone();
+
+        let join = thread::spawn(move || {
+            run_recording_thread(
+                cfg,
+                out_clone,
+                sf,
+                pf,
+                sc,
+                av,
+                metrics,
+                preview_store,
+                preview_enabled,
+                window_visible,
+            );
+        });
+
+        self.active_recording = Some(ActiveRecording {
+            stop_flag,
+            pause_flag,
+            screenshot_req,
+            audio_volumes,
+            join: Some(join),
+        });
+
+        Ok(output_str)
+    }
+
+    pub fn pause_recording(&mut self, paused: bool) -> bool {
+        if let Some(ref rec) = self.active_recording {
+            rec.pause_flag.store(paused, Ordering::Release);
+            let cur = self.metrics.get_state();
+            if paused && cur == RecorderState::Recording {
+                self.metrics.set_state(RecorderState::Paused);
+            } else if !paused && cur == RecorderState::Paused {
+                self.metrics.set_state(RecorderState::Recording);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn stop_recording_async(&mut self) -> String {
+        if let Some(ref rec) = self.active_recording {
+            self.metrics.set_state(RecorderState::Stopping);
+            rec.stop_flag.store(true, Ordering::Release);
+        }
+        self.metrics
+            .output_path
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn stop_recording_blocking(&mut self) -> String {
+        if let Some(mut rec) = self.active_recording.take() {
+            self.metrics.set_state(RecorderState::Stopping);
+            rec.stop_flag.store(true, Ordering::Release);
+            if let Some(join) = rec.join.take() {
+                let _ = join.join();
+            }
+            if self.metrics.get_state() != RecorderState::Error {
+                self.metrics.set_state(RecorderState::Idle);
+            }
+        }
+        self.metrics
+            .output_path
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn take_screenshot(&mut self) -> Result<String, String> {
+        let out = generate_output_path(&self.config.output_dir, "XyREC_Shot", "png");
+        let out_str = out.to_string_lossy().to_string();
+
+        if let Some(ref rec) = self.active_recording {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if let Ok(mut slot) = rec.screenshot_req.lock() {
+                *slot = Some((out.clone(), tx));
+            }
+            if let Ok(res) = rx.recv_timeout(Duration::from_millis(1500)) {
+                return res.map(|_| out_str);
+            }
+        }
+        if let Some(ref pw) = self.preview_worker {
+            let (tx, rx) = mpsc::sync_channel(1);
+            if let Ok(mut slot) = pw.screenshot_req.lock() {
+                *slot = Some((out.clone(), tx));
+            }
+            if let Ok(res) = rx.recv_timeout(Duration::from_millis(1500)) {
+                return res.map(|_| out_str);
+            }
+        }
+
+        let mode = if self.config.mode == CaptureMode::AudioOnly {
+            CaptureMode::Display
+        } else {
+            self.config.mode
+        };
+        let target_id = self.config.target_id;
+        let cursor = self.config.capture_cursor;
+        let borderless = self.config.borderless_capture;
+        let out_clone = out.clone();
+
+        let res = thread::spawn(move || -> Result<(), String> {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            }
+            let r = (|| -> Result<(), String> {
+                let d3d = D3dContext::new().map_err(|e| e.to_string())?;
+                let cap = WgcCapture::start(&d3d, mode, target_id, cursor, borderless)
+                    .map_err(|e| e.to_string())?;
+                let deadline = Instant::now() + Duration::from_millis(1200);
+                while cap.sequence() == 0 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let Some((tex, _, _)) = cap.latest_texture() else {
+                    return Err("Не удалось получить кадр для скриншота".to_string());
+                };
+                save_bgra_texture_to_png(&d3d, &tex, &out_clone).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            unsafe {
+                RoUninitialize();
+                CoUninitialize();
+            }
+            r
+        })
+        .join()
+        .map_err(|_| "Ошибка потока скриншота".to_string())?;
+
+        res?;
+        Ok(out_str)
+    }
+
+    fn reap_finished_recording(&mut self) {
+        let finished = self
+            .active_recording
+            .as_ref()
+            .and_then(|r| r.join.as_ref())
+            .map(|j| j.is_finished())
+            .unwrap_or(false);
+        if finished {
+            if let Some(mut rec) = self.active_recording.take() {
+                if let Some(j) = rec.join.take() {
+                    let _ = j.join();
+                }
+            }
+            self.sync_idle_audio();
+            self.sync_preview_worker();
+        }
+    }
+
+    pub fn telemetry(&mut self) -> TelemetrySnapshot {
+        self.reap_finished_recording();
+
+        let cpu = self.cpu_meter.sample_pct();
+        if cpu >= 0.0 {
+            self.last_cpu_pct = cpu;
+        }
+
+        let (sys_peak, mic_peak) = if self.active_recording.is_some() {
+            (
+                f32::from_bits(self.metrics.system_peak_bits.load(Ordering::Relaxed)),
+                f32::from_bits(self.metrics.mic_peak_bits.load(Ordering::Relaxed)),
+            )
+        } else if let Some(ref idle) = self.idle_audio {
+            idle.peaks()
+        } else {
+            (0.0, 0.0)
+        };
+
+        let output_path = self
+            .metrics
+            .output_path
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
+        let file_size_bytes = if self.active_recording.is_some() && !output_path.is_empty() {
+            std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            self.metrics.file_size_bytes.load(Ordering::Relaxed)
+        };
+
+        TelemetrySnapshot {
+            state: self.metrics.get_state(),
+            elapsed_ms: self.metrics.elapsed_ms.load(Ordering::Relaxed),
+            encoded_frames: self.metrics.encoded_frames.load(Ordering::Relaxed),
+            dropped_frames: self.metrics.dropped_frames.load(Ordering::Relaxed),
+            current_fps: f32::from_bits(self.metrics.current_fps_bits.load(Ordering::Relaxed)),
+            file_size_bytes,
+            output_path,
+            encoder_label: self
+                .metrics
+                .encoder_label
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default(),
+            video_width: self.metrics.video_width.load(Ordering::Relaxed),
+            video_height: self.metrics.video_height.load(Ordering::Relaxed),
+            system_peak: sys_peak,
+            mic_peak,
+            process_ram_mb: process_ram_mb(),
+            process_cpu_pct: self.last_cpu_pct,
+            disk_free_gb: disk_free_gb(&self.config.output_dir),
+            preview_active: self.metrics.preview_active.load(Ordering::Relaxed),
+            preview_width: self.metrics.preview_width.load(Ordering::Relaxed),
+            preview_height: self.metrics.preview_height.load(Ordering::Relaxed),
+            last_error: self
+                .metrics
+                .last_error
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default(),
+            pending_hotkey: self.hotkeys.take_pending(),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.hotkeys.stop();
+        let _ = self.stop_recording_blocking();
+        self.stop_preview_worker();
+        if let Some(idle) = self.idle_audio.take() {
+            idle.stop_detached();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_idle_preview_thread(
+    mode: CaptureMode,
+    target_id: i64,
+    capture_cursor: bool,
+    borderless: bool,
+    preview_quality: PreviewQuality,
+    resolution: ResolutionPreset,
+    color_range: ColorRange,
+    gpu_index: i32,
+    stop: Arc<AtomicBool>,
+    screenshot_req: ScreenshotReq,
+    preview_store: Arc<Mutex<PreviewFrameStore>>,
+    metrics: Arc<SharedMetrics>,
+) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    let _ = (|| -> windows::core::Result<()> {
+        let mut d3d = D3dContext::new_for_adapter(gpu_index)?;
+        let cap = match WgcCapture::start(&d3d, mode, target_id, capture_cursor, borderless) {
+            Ok(c) => c,
+            Err(_) if gpu_index >= 0 => {
+                d3d = D3dContext::new()?;
+                WgcCapture::start(&d3d, mode, target_id, capture_cursor, borderless)?
+            }
+            Err(e) => return Err(e),
+        };
+        metrics.preview_active.store(true, Ordering::Release);
+
+        let full_range = color_range == ColorRange::Full;
+        let (max_w, max_h) = match preview_quality {
+            PreviewQuality::Compressed => (640.0, 360.0),
+            PreviewQuality::Sharp | PreviewQuality::Exact => (1280.0, 720.0),
+        };
+
+        let mut last_seq = 0u64;
+        let mut conv: Option<GpuVideoConverter> = None;
+        let mut exact_to_nv12: Option<GpuVideoConverter> = None;
+        let mut exact_nv12_tex: Option<ID3D11Texture2D> = None;
+        let mut exact_to_bgra: Option<GpuVideoConverter> = None;
+        let mut cur_out_dims = (0u32, 0u32);
+        let mut scaled_tex: Option<ID3D11Texture2D> = None;
+        let mut staging_tex: Option<ID3D11Texture2D> = None;
+        let mut rgba_buf: Vec<u8> = Vec::new();
+        let mut cur_pw = 0u32;
+        let mut cur_ph = 0u32;
+        let mut last_notify = Instant::now();
+
+        while !stop.load(Ordering::Relaxed) {
+            let seq = cap.sequence();
+            let has_shot = screenshot_req
+                .lock()
+                .ok()
+                .map(|s| s.is_some())
+                .unwrap_or(false);
+
+            if seq != last_seq || has_shot {
+                if let Some((src_tex, sw, sh)) = cap.latest_texture() {
+                    last_seq = seq;
+
+                    if let Some((shot_path, tx)) =
+                        screenshot_req.lock().ok().and_then(|mut s| s.take())
+                    {
+                        let r = save_bgra_texture_to_png(&d3d, &src_tex, &shot_path)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(r);
+                    }
+
+                    let (pw, ph) = compute_preview_size_for(sw, sh, max_w, max_h);
+                    if cur_pw != pw || cur_ph != ph || staging_tex.is_none() {
+                        cur_pw = pw;
+                        cur_ph = ph;
+                        conv = GpuVideoConverter::new(&d3d, sw, sh, pw, ph, false, true).ok();
+                        scaled_tex = d3d.create_bgra_texture(pw, ph).ok();
+                        staging_tex = d3d
+                            .create_staging_texture(pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM)
+                            .ok();
+                    } else if let Some(ref c) = conv {
+                        if !c.matches(sw, sh, pw, ph) {
+                            conv = GpuVideoConverter::new(&d3d, sw, sh, pw, ph, false, true).ok();
+                        }
+                    }
+
+                    let mut converted_ok = false;
+                    if preview_quality == PreviewQuality::Exact {
+                        let (ow, oh) = compute_output_size(sw, sh, resolution);
+                        if cur_out_dims != (ow, oh) || exact_nv12_tex.is_none() {
+                            cur_out_dims = (ow, oh);
+                            exact_to_nv12 =
+                                GpuVideoConverter::new(&d3d, sw, sh, ow, oh, true, full_range).ok();
+                            exact_nv12_tex = d3d.create_nv12_texture(ow, oh).ok();
+                            exact_to_bgra =
+                                GpuVideoConverter::new_nv12_to_bgra(&d3d, ow, oh, pw, ph, full_range)
+                                    .ok();
+                        } else if let Some(ref c) = exact_to_bgra {
+                            if !c.matches(ow, oh, pw, ph) {
+                                exact_to_bgra = GpuVideoConverter::new_nv12_to_bgra(
+                                    &d3d, ow, oh, pw, ph, full_range,
+                                )
+                                .ok();
+                            }
+                        }
+
+                        if let (
+                            Some(ref c_nv12),
+                            Some(ref nv12),
+                            Some(ref c_bgra),
+                            Some(ref stex),
+                        ) = (&exact_to_nv12, &exact_nv12_tex, &exact_to_bgra, &scaled_tex)
+                        {
+                            if blt_convert(c_nv12, &src_tex, nv12).is_ok()
+                                && blt_convert(c_bgra, nv12, stex).is_ok()
+                            {
+                                converted_ok = true;
+                            }
+                        }
+                    }
+
+                    if !converted_ok {
+                        if let (Some(ref c), Some(ref stex)) = (&conv, &scaled_tex) {
+                            converted_ok = blt_convert(c, &src_tex, stex).is_ok();
+                        }
+                    }
+
+                    if converted_ok {
+                        if let (Some(ref stex), Some(ref stage)) = (&scaled_tex, &staging_tex) {
+                            if readback_bgra_to_rgba(&d3d, stex, stage, pw, ph, &mut rgba_buf)
+                                .is_ok()
+                            {
+                                metrics.preview_width.store(pw, Ordering::Relaxed);
+                                metrics.preview_height.store(ph, Ordering::Relaxed);
+                                let notify = preview_store
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut s| s.update(pw, ph, &rgba_buf));
+                                if let Some((cb, ctx)) = notify {
+                                    cb(ctx as *mut c_void);
+                                }
+                                last_notify = Instant::now();
+                            }
+                        }
+                    }
+                }
+            } else if last_notify.elapsed() >= Duration::from_millis(250) {
+                let notify = preview_store
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.notify_target());
+                if let Some((cb, ctx)) = notify {
+                    cb(ctx as *mut c_void);
+                }
+                last_notify = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(42));
+        }
+        Ok(())
+    })();
+
+    metrics.preview_active.store(false, Ordering::Release);
+    unsafe {
+        RoUninitialize();
+        CoUninitialize();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_recording_thread(
+    cfg: RecordingConfig,
+    output_path: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    pause_flag: Arc<AtomicBool>,
+    screenshot_req: ScreenshotReq,
+    audio_volumes: Arc<Mutex<(f32, f32)>>,
+    metrics: Arc<SharedMetrics>,
+    preview_store: Arc<Mutex<PreviewFrameStore>>,
+    preview_enabled: Arc<AtomicBool>,
+    window_visible: Arc<AtomicBool>,
+) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+
+    let result = if cfg.mode == CaptureMode::AudioOnly {
+        run_audio_only_recording(&cfg, &output_path, &stop_flag, &pause_flag, &audio_volumes, &metrics)
+    } else {
+        run_video_recording(
+            &cfg,
+            &output_path,
+            &stop_flag,
+            &pause_flag,
+            &screenshot_req,
+            &audio_volumes,
+            &metrics,
+            &preview_store,
+            &preview_enabled,
+            &window_visible,
+        )
+    };
+
+    if let Err(err) = result {
+        metrics.set_error(err);
+    } else {
+        if let Ok(meta) = std::fs::metadata(&output_path) {
+            metrics.file_size_bytes.store(meta.len(), Ordering::Release);
+        }
+        metrics.set_state(RecorderState::Idle);
+    }
+
+    unsafe {
+        RoUninitialize();
+        CoUninitialize();
+    }
+}
+
+fn run_audio_only_recording(
+    cfg: &RecordingConfig,
+    output_path: &PathBuf,
+    stop_flag: &Arc<AtomicBool>,
+    pause_flag: &Arc<AtomicBool>,
+    audio_volumes: &Arc<Mutex<(f32, f32)>>,
+    metrics: &Arc<SharedMetrics>,
+) -> Result<(), String> {
+    let sys_on = cfg.record_system_audio || !cfg.record_mic;
+    let mic_on = cfg.record_mic;
+
+    let mut audio = AudioEngine::start(
+        sys_on,
+        mic_on,
+        cfg.system_audio_device_id.clone(),
+        cfg.mic_device_id.clone(),
+        cfg.system_volume,
+        cfg.mic_volume,
+    );
+    audio.set_recording(true);
+
+    let mut m4a_enc = None;
+    let mut wav_enc = None;
+    match cfg.audio_only_format {
+        AudioOnlyFormat::M4a => {
+            let enc = Mp4Encoder::create_audio_only_m4a(output_path, cfg.audio_bitrate_kbps)
+                .map_err(|e| format!("Ошибка инициализации AAC: {}", e))?;
+            if let Ok(mut lbl) = metrics.encoder_label.lock() {
+                *lbl = enc.encoder_label.clone();
+            }
+            m4a_enc = Some(enc);
+        }
+        AudioOnlyFormat::Wav => {
+            let wav = WavWriter::create(output_path)
+                .map_err(|e| format!("Ошибка создания WAV: {}", e))?;
+            if let Ok(mut lbl) = metrics.encoder_label.lock() {
+                *lbl = "PCM WAV 48kHz 16-bit".to_string();
+            }
+            wav_enc = Some(wav);
+        }
+    }
+
+    metrics.video_width.store(0, Ordering::Release);
+    metrics.video_height.store(0, Ordering::Release);
+    metrics.set_state(RecorderState::Recording);
+
+    let timer = HighResTimer::new();
+    let mut clock = RecordingClock::new();
+    let mut chunk = [0i16; CHUNK_SAMPLES_20MS];
+    let mut chunk_idx: u64 = 0;
+    let chunk_dur_hns: i64 = 200_000;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        if let Ok(vols) = audio_volumes.lock() {
+            audio.set_volumes(vols.0, vols.1);
+        }
+        let (sp, mp) = audio.peaks();
+        metrics.system_peak_bits.store(sp.to_bits(), Ordering::Relaxed);
+        metrics.mic_peak_bits.store(mp.to_bits(), Ordering::Relaxed);
+
+        let paused = pause_flag.load(Ordering::Acquire);
+        clock.set_paused(paused);
+        if paused {
+            audio.drain_rings();
+            timer.sleep_hns(200_000);
+            continue;
+        }
+
+        let target_hns = (chunk_idx as i64) * chunk_dur_hns;
+        let now_hns = clock.elapsed_hns();
+        if now_hns < target_hns {
+            timer.sleep_hns((target_hns - now_hns).min(250_000));
+            continue;
+        }
+
+        audio.mix_chunk_20ms(&mut chunk);
+        if let Some(ref enc) = m4a_enc {
+            let _ = enc.write_pcm_audio(&chunk, target_hns, chunk_dur_hns);
+        }
+        if let Some(ref mut wav) = wav_enc {
+            let _ = wav.write_samples(&chunk);
+        }
+
+        chunk_idx += 1;
+        metrics
+            .elapsed_ms
+            .store(clock.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    audio.set_recording(false);
+    audio.stop();
+    if let Some(ref mut enc) = m4a_enc {
+        enc.finalize()
+            .map_err(|e| format!("Ошибка финализации M4A: {}", e))?;
+    }
+    if let Some(ref mut wav) = wav_enc {
+        wav.finalize()
+            .map_err(|e| format!("Ошибка финализации WAV: {}", e))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_video_recording(
+    cfg: &RecordingConfig,
+    output_path: &PathBuf,
+    stop_flag: &Arc<AtomicBool>,
+    pause_flag: &Arc<AtomicBool>,
+    screenshot_req: &ScreenshotReq,
+    audio_volumes: &Arc<Mutex<(f32, f32)>>,
+    metrics: &Arc<SharedMetrics>,
+    preview_store: &Arc<Mutex<PreviewFrameStore>>,
+    preview_enabled: &Arc<AtomicBool>,
+    window_visible: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut d3d = D3dContext::new_for_adapter(cfg.gpu_index)
+        .map_err(|e| format!("Ошибка Direct3D 11: {}", e))?;
+    let capture = match WgcCapture::start(
+        &d3d,
+        cfg.mode,
+        cfg.target_id,
+        cfg.capture_cursor,
+        cfg.borderless_capture,
+    ) {
+        Ok(c) => c,
+        Err(e) if cfg.gpu_index >= 0 => {
+            d3d = D3dContext::new().map_err(|e2| format!("Ошибка Direct3D 11: {}", e2))?;
+            WgcCapture::start(
+                &d3d,
+                cfg.mode,
+                cfg.target_id,
+                cfg.capture_cursor,
+                cfg.borderless_capture,
+            )
+            .map_err(|_| format!("Ошибка захвата WGC: {}", e))?
+        }
+        Err(e) => return Err(format!("Ошибка захвата WGC: {}", e)),
+    };
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while capture.sequence() == 0 && !stop_flag.load(Ordering::Relaxed) && Instant::now() < wait_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if stop_flag.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let (init_sw, init_sh) = capture
+        .latest_texture()
+        .map(|(_, w, h)| (w, h))
+        .unwrap_or_else(|| capture.initial_size());
+    let (out_w, out_h) = compute_output_size(init_sw, init_sh, cfg.resolution);
+    let fps = cfg.fps.clamp(24, 120);
+    let with_audio = cfg.record_system_audio || cfg.record_mic;
+
+    let mut encoder = Mp4Encoder::create_video_mp4(
+        output_path,
+        &d3d,
+        out_w,
+        out_h,
+        fps,
+        cfg.bitrate_kbps,
+        cfg.codec,
+        cfg.hardware_encoder,
+        cfg.color_range,
+        cfg.rate_control,
+        cfg.quality,
+        cfg.keyframe_interval_sec,
+        cfg.encoder_preset,
+        with_audio,
+        cfg.audio_bitrate_kbps,
+    )
+    .map_err(|e| format!("Ошибка Media Foundation энкодера: {}", e))?;
+
+    metrics.video_width.store(out_w, Ordering::Release);
+    metrics.video_height.store(out_h, Ordering::Release);
+    if let Ok(mut lbl) = metrics.encoder_label.lock() {
+        *lbl = encoder.encoder_label.clone();
+    }
+
+    // Кольцо NV12
+    let nv12_ring: Vec<ID3D11Texture2D> = if encoder.input_path == VideoInputPath::GpuNv12 {
+        let mut ring = Vec::with_capacity(4);
+        for _ in 0..4 {
+            ring.push(
+                d3d.create_nv12_texture(out_w, out_h)
+                    .map_err(|e| format!("Ошибка NV12 текстуры: {}", e))?,
+            );
+        }
+        ring
+    } else {
+        Vec::new()
+    };
+
+    let cpu_scaled_tex = if encoder.input_path == VideoInputPath::CpuRgb32 {
+        Some(
+            d3d.create_bgra_texture(out_w, out_h)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let cpu_staging_tex = if encoder.input_path == VideoInputPath::CpuRgb32 {
+        Some(
+            d3d.create_staging_texture(out_w, out_h, DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+    let mut cpu_bgra_buf: Vec<u8> = Vec::new();
+    let mut enc_conv: Option<GpuVideoConverter> = None;
+
+    let mut prev_conv: Option<GpuVideoConverter> = None;
+    let mut prev_scaled: Option<ID3D11Texture2D> = None;
+    let mut prev_stage: Option<ID3D11Texture2D> = None;
+    let mut prev_rgba: Vec<u8> = Vec::new();
+    let mut prev_dims = (0u32, 0u32);
+    let mut last_preview_time = Instant::now();
+
+    let audio_engine = if with_audio {
+        let eng = AudioEngine::start(
+            cfg.record_system_audio,
+            cfg.record_mic,
+            cfg.system_audio_device_id.clone(),
+            cfg.mic_device_id.clone(),
+            cfg.system_volume,
+            cfg.mic_volume,
+        );
+        eng.set_recording(true);
+        Some(eng)
+    } else {
+        None
+    };
+
+    metrics.set_state(RecorderState::Recording);
+
+    let timer = HighResTimer::new();
+    let mut clock = RecordingClock::new();
+    let frame_dur_hns: i64 = 10_000_000 / (fps as i64);
+    let audio_dur_hns: i64 = 200_000;
+    let mut frame_idx: u64 = 0;
+    let mut audio_chunk_idx: u64 = 0;
+    let mut audio_pcm = [0i16; CHUNK_SAMPLES_20MS];
+    let mut fps_window_start = Instant::now();
+    let mut fps_window_frames: u64 = 0;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        if let Some(ref eng) = audio_engine {
+            if let Ok(vols) = audio_volumes.lock() {
+                eng.set_volumes(vols.0, vols.1);
+            }
+            let (sp, mp) = eng.peaks();
+            metrics.system_peak_bits.store(sp.to_bits(), Ordering::Relaxed);
+            metrics.mic_peak_bits.store(mp.to_bits(), Ordering::Relaxed);
+        }
+
+        let paused = pause_flag.load(Ordering::Acquire);
+        clock.set_paused(paused);
+        if paused {
+            if let Some(ref eng) = audio_engine {
+                eng.drain_rings();
+            }
+            timer.sleep_hns(150_000);
+            continue;
+        }
+
+        let now_hns = clock.elapsed_hns();
+
+        if let Some(ref eng) = audio_engine {
+            while ((audio_chunk_idx as i64) * audio_dur_hns) <= now_hns {
+                let pts = (audio_chunk_idx as i64) * audio_dur_hns;
+                eng.mix_chunk_20ms(&mut audio_pcm);
+                let _ = encoder.write_pcm_audio(&audio_pcm, pts, audio_dur_hns);
+                audio_chunk_idx += 1;
+            }
+        }
+
+        let target_video_hns = (frame_idx as i64) * frame_dur_hns;
+        if now_hns < target_video_hns {
+            let sleep_hns = (target_video_hns - now_hns).min(200_000);
+            timer.sleep_hns(sleep_hns);
+            continue;
+        }
+
+        // Сброс рассинхрона
+        if now_hns - target_video_hns > frame_dur_hns * 3 {
+            let expected_idx = (now_hns / frame_dur_hns) as u64;
+            let skipped = expected_idx.saturating_sub(frame_idx);
+            if skipped > 0 {
+                metrics.dropped_frames.fetch_add(skipped, Ordering::Relaxed);
+                frame_idx = expected_idx;
+            }
+        }
+
+        let pts_hns = (frame_idx as i64) * frame_dur_hns;
+        if let Some((src_tex, sw, sh)) = capture.latest_texture() {
+            if let Some((shot_path, tx)) = screenshot_req.lock().ok().and_then(|mut s| s.take()) {
+                let r = save_bgra_texture_to_png(&d3d, &src_tex, &shot_path)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(r);
+            }
+
+            let enc_is_nv12 = encoder.input_path == VideoInputPath::GpuNv12;
+            let full_range = cfg.color_range == ColorRange::Full;
+            let need_conv = enc_conv
+                .as_ref()
+                .map(|c| !c.matches(sw, sh, out_w, out_h))
+                .unwrap_or(true);
+            if need_conv {
+                enc_conv =
+                    GpuVideoConverter::new(&d3d, sw, sh, out_w, out_h, enc_is_nv12, full_range)
+                        .ok();
+            }
+
+            let write_ok = match encoder.input_path {
+                VideoInputPath::GpuNv12 => {
+                    let slot = (frame_idx as usize) % nv12_ring.len();
+                    let nv12_tex = &nv12_ring[slot];
+                    if let Some(ref conv) = enc_conv {
+                        if blt_convert(conv, &src_tex, nv12_tex).is_ok() {
+                            encoder
+                                .write_gpu_nv12_frame(nv12_tex, pts_hns, frame_dur_hns)
+                                .is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                VideoInputPath::CpuRgb32 => {
+                    if let (Some(ref conv), Some(ref stex), Some(ref stage)) =
+                        (&enc_conv, &cpu_scaled_tex, &cpu_staging_tex)
+                    {
+                        if blt_convert(conv, &src_tex, stex).is_ok()
+                            && readback_bgra_tight(&d3d, stex, stage, out_w, out_h, &mut cpu_bgra_buf)
+                                .is_ok()
+                        {
+                            encoder
+                                .write_cpu_rgb32_frame(&cpu_bgra_buf, pts_hns, frame_dur_hns)
+                                .is_ok()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+            };
+
+            if write_ok {
+                metrics.encoded_frames.fetch_add(1, Ordering::Relaxed);
+                fps_window_frames += 1;
+            } else {
+                metrics.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            }
+
+            let want_live_preview = preview_enabled.load(Ordering::Relaxed)
+                && window_visible.load(Ordering::Relaxed)
+                && !cfg.eco_preview_during_record;
+            metrics
+                .preview_active
+                .store(want_live_preview, Ordering::Relaxed);
+
+            if want_live_preview && last_preview_time.elapsed() >= Duration::from_millis(66) {
+                last_preview_time = Instant::now();
+                let (pw, ph) = compute_preview_size(sw, sh);
+                if prev_dims != (pw, ph) || prev_stage.is_none() {
+                    prev_dims = (pw, ph);
+                    prev_conv = GpuVideoConverter::new(&d3d, sw, sh, pw, ph, false, true).ok();
+                    prev_scaled = d3d.create_bgra_texture(pw, ph).ok();
+                    prev_stage = d3d
+                        .create_staging_texture(pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM)
+                        .ok();
+                } else if let Some(ref c) = prev_conv {
+                    if !c.matches(sw, sh, pw, ph) {
+                        prev_conv = GpuVideoConverter::new(&d3d, sw, sh, pw, ph, false, true).ok();
+                    }
+                }
+                if let (Some(ref c), Some(ref stex), Some(ref stage)) =
+                    (&prev_conv, &prev_scaled, &prev_stage)
+                {
+                    if blt_convert(c, &src_tex, stex).is_ok()
+                        && readback_bgra_to_rgba(&d3d, stex, stage, pw, ph, &mut prev_rgba).is_ok()
+                    {
+                        metrics.preview_width.store(pw, Ordering::Relaxed);
+                        metrics.preview_height.store(ph, Ordering::Relaxed);
+                        let notify = preview_store
+                            .lock()
+                            .ok()
+                            .and_then(|mut s| s.update(pw, ph, &prev_rgba));
+                        if let Some((cb, ctx)) = notify {
+                            cb(ctx as *mut c_void);
+                        }
+                    }
+                }
+            }
+        }
+
+        frame_idx += 1;
+        metrics
+            .elapsed_ms
+            .store(clock.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+        let win_secs = fps_window_start.elapsed().as_secs_f32();
+        if win_secs >= 0.5 {
+            let measured = fps_window_frames as f32 / win_secs;
+            metrics
+                .current_fps_bits
+                .store(measured.to_bits(), Ordering::Relaxed);
+            fps_window_start = Instant::now();
+            fps_window_frames = 0;
+        }
+    }
+
+    if let Some(mut eng) = audio_engine {
+        eng.set_recording(false);
+        eng.stop();
+    }
+
+    encoder
+        .finalize()
+        .map_err(|e| format!("Ошибка финализации MP4: {}", e))?;
+
+    Ok(())
+}
