@@ -102,7 +102,7 @@ class UpdateService {
   static Future<void> runInstaller(File installer) async {
     await Process.start(
       installer.path,
-      const [],
+      const ['--update'],
       mode: ProcessStartMode.detached,
     );
   }

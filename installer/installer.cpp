@@ -10,6 +10,10 @@ using namespace xyrec_setup;
 
 namespace {
 
+#ifndef XYREC_VERSION_W
+#define XYREC_VERSION_W L"0.1.6"
+#endif
+
 constexpr UINT WM_APP_PROGRESS = WM_APP + 1;
 constexpr UINT WM_APP_DONE = WM_APP + 2;
 constexpr UINT_PTR kAnimTimerId = 1;
@@ -25,6 +29,7 @@ enum HitId {
   kHitChkLaunch = 7,
   kHitCancel = 8,
   kHitPrimary = 9,
+  kHitOpenDir = 10,
 };
 
 enum Page {
@@ -62,12 +67,46 @@ struct InstallerState {
   std::wstring status_text = L"Подготовка установки...";
   std::wstring error_text;
   bool install_ok = false;
+  bool is_update = false;
+  bool silent_update = false;
+  std::wstring prev_version;
   uint64_t est_raw_mb = 0;
 
   std::thread worker;
 };
 
 InstallerState* g_state = nullptr;
+
+std::wstring ReadRegSz(HKEY root, const wchar_t* subkey, const wchar_t* value_name) {
+  HKEY hkey = nullptr;
+  if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hkey) != ERROR_SUCCESS) return L"";
+  wchar_t buf[MAX_PATH * 2]{};
+  DWORD size = sizeof(buf);
+  DWORD type = 0;
+  std::wstring out;
+  if (RegQueryValueExW(hkey, value_name, nullptr, &type, reinterpret_cast<BYTE*>(buf), &size) ==
+          ERROR_SUCCESS &&
+      (type == REG_SZ || type == REG_EXPAND_SZ)) {
+    out = buf;
+  }
+  RegCloseKey(hkey);
+  return out;
+}
+
+uint64_t GetFreeSpaceMb(const std::wstring& path) {
+  std::wstring probe = path;
+  while (probe.size() > 3 && GetFileAttributesW(probe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    size_t slash = probe.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || slash < 2) break;
+    probe = probe.substr(0, slash);
+  }
+  if (probe.size() == 2 && probe[1] == L':') probe += L"\\";
+  ULARGE_INTEGER avail{};
+  if (GetDiskFreeSpaceExW(probe.c_str(), &avail, nullptr, nullptr)) {
+    return static_cast<uint64_t>(avail.QuadPart / (1024 * 1024));
+  }
+  return 0;
+}
 
 float S(float logical) {
   return logical * (static_cast<float>(g_state ? g_state->dpi : 96) / 96.0f);
@@ -311,7 +350,7 @@ void RunInstallWorker() {
   const wchar_t* kUninstKey =
       L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XyREC";
   SetRegSz(HKEY_CURRENT_USER, kUninstKey, L"DisplayName", L"XyREC");
-  SetRegSz(HKEY_CURRENT_USER, kUninstKey, L"DisplayVersion", L"0.1.4 Alpha");
+  SetRegSz(HKEY_CURRENT_USER, kUninstKey, L"DisplayVersion", XYREC_VERSION_W);
   SetRegSz(HKEY_CURRENT_USER, kUninstKey, L"Publisher", L"XyREC");
   SetRegSz(HKEY_CURRENT_USER, kUninstKey, L"InstallLocation", dest_root);
   SetRegSz(HKEY_CURRENT_USER, kUninstKey, L"DisplayIcon", app_exe + L",0");
@@ -384,6 +423,12 @@ void BuildHits(RECT rc) {
   } else if (g_state->page == kPageDone) {
     float pri_w = S(138);
     g_state->hits.push_back(preserve({kHitPrimary, Gdiplus::RectF(w - pad - pri_w, btn_y, pri_w, btn_h)}));
+    if (g_state->install_ok) {
+      float open_w = S(140);
+      g_state->hits.push_back(preserve({kHitOpenDir, Gdiplus::RectF(w - pad - pri_w - S(10) - open_w, btn_y, open_w, btn_h)}));
+      float row_w = w - pad * 2;
+      g_state->hits.push_back(preserve({kHitChkLaunch, Gdiplus::RectF(pad, S(214), row_w, S(36))}));
+    }
   }
 }
 
@@ -417,7 +462,10 @@ void PaintWindow(HWND hwnd) {
 
   float pad = S(24);
   auto fam = CreateUiFontFamily();
-  DrawWordmark(g, *fam, pad, S(16), S(19), L"0.1.4 Alpha");
+  std::wstring ver_badge = g_state->is_update && !g_state->prev_version.empty()
+                               ? (g_state->prev_version + L" → " + std::wstring(XYREC_VERSION_W))
+                               : std::wstring(XYREC_VERSION_W);
+  DrawWordmark(g, *fam, pad, S(16), S(19), ver_badge.c_str());
 
   Gdiplus::Pen div_pen(Gdiplus::Color(255, 22, 22, 22), 1.0f);
   g.DrawLine(&div_pen, 1.0f, S(52), static_cast<float>(cw) - 1.0f, S(52));
@@ -459,11 +507,16 @@ void PaintWindow(HWND hwnd) {
       DrawPillButton(g, *fam, *browse_btn, L"Обзор", false, S(12.5f));
     }
 
-    g.DrawLine(&div_pen, pad, S(146), static_cast<float>(cw) - pad, S(146));
+    Gdiplus::RectF sw_card(pad, S(150), cw - pad * 2, S(160));
+    FillRoundRect(g, sw_card, S(12), Gdiplus::Color(255, 11, 11, 11));
+    DrawRoundRect(g, sw_card, S(12), Gdiplus::Color(255, 28, 28, 28), 1.0f);
 
     auto draw_sw = [&](int id, const wchar_t* text, bool val) {
       if (const auto* r = FindHit(id)) {
-        DrawSwitchRow(g, *fam, *r, text, val, S(13), S(34), S(19));
+        HitRect padded = *r;
+        padded.rect.X += S(12);
+        padded.rect.Width -= S(24);
+        DrawSwitchRow(g, *fam, padded, text, val, S(13), S(34), S(19));
       }
     };
     draw_sw(kHitChkDesktop, L"Ярлык на рабочем столе", g_state->chk_desktop);
@@ -475,20 +528,27 @@ void PaintWindow(HWND hwnd) {
     g.DrawLine(&div_pen, 1.0f, foot_y, static_cast<float>(cw) - 1.0f, foot_y);
 
     if (g_state->est_raw_mb > 0) {
-      wchar_t sz_str[48]{};
-      swprintf_s(sz_str, L"~%llu МБ", static_cast<unsigned long long>(g_state->est_raw_mb));
+      uint64_t free_mb = GetFreeSpaceMb(g_state->install_dir);
+      wchar_t sz_str[96]{};
+      if (free_mb > 0) {
+        swprintf_s(sz_str, L"~%llu МБ  |  Свободно %.1f ГБ",
+                   static_cast<unsigned long long>(g_state->est_raw_mb),
+                   static_cast<double>(free_mb) / 1024.0);
+      } else {
+        swprintf_s(sz_str, L"~%llu МБ", static_cast<unsigned long long>(g_state->est_raw_mb));
+      }
       g.DrawString(sz_str, -1, &lbl_font,
-                   Gdiplus::RectF(pad, foot_y, S(120), S(68)), &fmt_left, &muted_br);
+                   Gdiplus::RectF(pad, foot_y, S(220), S(68)), &fmt_left, &muted_br);
     }
 
     if (const auto* cancel_btn = FindHit(kHitCancel)) {
       DrawPillButton(g, *fam, *cancel_btn, L"Отмена", false, S(13));
     }
     if (const auto* inst_btn = FindHit(kHitPrimary)) {
-      DrawPillButton(g, *fam, *inst_btn, L"Установить", true, S(13));
+      DrawPillButton(g, *fam, *inst_btn, g_state->is_update ? L"Обновить" : L"Установить", true, S(13));
     }
   } else if (g_state->page == kPageInstalling) {
-    g.DrawString(L"Установка XyREC", -1, &title_font,
+    g.DrawString(g_state->is_update ? L"Обновление XyREC" : L"Установка XyREC", -1, &title_font,
                  Gdiplus::RectF(pad, S(146), cw - pad * 2, S(28)), &fmt_left, &white_br);
 
     std::wstring st;
@@ -505,24 +565,42 @@ void PaintWindow(HWND hwnd) {
     g.DrawString(pct_str, -1, &val_font,
                  Gdiplus::RectF(cw - pad - S(48), S(184), S(48), S(20)), &fmt_right, &white_br);
 
-    Gdiplus::RectF track(pad, S(214), cw - pad * 2, S(4));
+    Gdiplus::RectF track(pad, S(214), cw - pad * 2, S(6));
     DrawProgressTrack(g, track, g_state->visual_progress);
   } else if (g_state->page == kPageDone) {
     if (g_state->install_ok) {
-      g.DrawString(L"XyREC установлен", -1, &title_font,
-                   Gdiplus::RectF(pad, S(94), cw - pad * 2, S(28)), &fmt_left, &white_br);
+      Gdiplus::SolidBrush badge_br(Gdiplus::Color(255, 255, 255, 255));
+      g.FillEllipse(&badge_br, pad, S(86), S(38), S(38));
+      Gdiplus::Pen check_pen(Gdiplus::Color(255, 0, 0, 0), S(2.6f));
+      check_pen.SetStartCap(Gdiplus::LineCapRound);
+      check_pen.SetEndCap(Gdiplus::LineCapRound);
+      check_pen.SetLineJoin(Gdiplus::LineJoinRound);
+      Gdiplus::PointF pts[3] = {
+          Gdiplus::PointF(pad + S(11), S(105)),
+          Gdiplus::PointF(pad + S(17), S(112)),
+          Gdiplus::PointF(pad + S(27), S(99)),
+      };
+      g.DrawLines(&check_pen, pts, 3);
 
-      Gdiplus::StringFormat fmt_wrap;
-      fmt_wrap.SetAlignment(Gdiplus::StringAlignmentNear);
-      std::wstring msg = g_state->install_dir +
-                         (g_state->chk_launch
-                              ? L"\n\nПриложение запустится автоматически после нажатия «Готово»."
-                              : L"");
-      g.DrawString(msg.c_str(), -1, &val_font,
-                   Gdiplus::RectF(pad, S(132), cw - pad * 2, S(90)), &fmt_wrap, &muted_br);
+      g.DrawString(g_state->is_update ? L"XyREC обновлён" : L"XyREC установлен", -1, &title_font,
+                   Gdiplus::RectF(pad + S(52), S(90), cw - pad * 2 - S(52), S(28)), &fmt_left, &white_br);
+
+      Gdiplus::RectF dir_box(pad, S(148), cw - pad * 2, S(42));
+      FillRoundRect(g, dir_box, S(10), Gdiplus::Color(255, 14, 14, 14));
+      DrawRoundRect(g, dir_box, S(10), Gdiplus::Color(255, 32, 32, 32), 1.0f);
+      g.DrawString(g_state->install_dir.c_str(), -1, &val_font,
+                   Gdiplus::RectF(dir_box.X + S(14), dir_box.Y, dir_box.Width - S(28), dir_box.Height),
+                   &fmt_left, &muted_br);
+
+      if (const auto* r = FindHit(kHitChkLaunch)) {
+        DrawSwitchRow(g, *fam, *r, L"Запустить XyREC после закрытия", g_state->chk_launch, S(13), S(34), S(19));
+      }
 
       float foot_y = static_cast<float>(ch) - S(68);
       g.DrawLine(&div_pen, 1.0f, foot_y, static_cast<float>(cw) - 1.0f, foot_y);
+      if (const auto* open_btn = FindHit(kHitOpenDir)) {
+        DrawPillButton(g, *fam, *open_btn, L"Открыть папку", false, S(13));
+      }
       if (const auto* done_btn = FindHit(kHitPrimary)) {
         DrawPillButton(g, *fam, *done_btn, L"Готово", true, S(13));
       }
@@ -592,8 +670,22 @@ void HandleClick(HWND hwnd, int hit_id) {
       g_state->chk_launch = !g_state->chk_launch;
       InvalidateRect(hwnd, nullptr, FALSE);
       break;
+    case kHitOpenDir:
+      if (!g_state->install_dir.empty()) {
+        ShellExecuteW(nullptr, L"open", g_state->install_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      }
+      break;
     case kHitPrimary:
       if (g_state->page == kPageSetup) {
+        uint64_t free_mb = GetFreeSpaceMb(g_state->install_dir);
+        if (free_mb > 0 && g_state->est_raw_mb > 0 && free_mb < g_state->est_raw_mb + 20) {
+          wchar_t warn[196]{};
+          swprintf_s(warn, L"Недостаточно места на диске.\nНужно ~%llu МБ, свободно %llu МБ.",
+                     static_cast<unsigned long long>(g_state->est_raw_mb + 20),
+                     static_cast<unsigned long long>(free_mb));
+          MessageBoxW(hwnd, warn, L"XyREC", MB_ICONWARNING);
+          break;
+        }
         g_state->page = kPageInstalling;
         g_state->visual_progress = 0.02f;
         g_state->target_progress.store(0.05f, std::memory_order_release);
@@ -785,7 +877,7 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 
 }
 
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
   SetProcessDPIAware();
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -796,8 +888,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   InstallerState state{};
   g_state = &state;
 
-  std::wstring local_app = GetKnownFolder(FOLDERID_LocalAppData);
-  state.install_dir = local_app.empty() ? L"C:\\XyREC" : (local_app + L"\\Programs\\XyREC");
+  const wchar_t* kUninstKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XyREC";
+  std::wstring existing_dir = ReadRegSz(HKEY_CURRENT_USER, kUninstKey, L"InstallLocation");
+  std::wstring existing_ver = ReadRegSz(HKEY_CURRENT_USER, kUninstKey, L"DisplayVersion");
+  if (!existing_dir.empty()) {
+    state.install_dir = existing_dir;
+    state.is_update = true;
+    state.prev_version = existing_ver;
+  } else {
+    std::wstring local_app = GetKnownFolder(FOLDERID_LocalAppData);
+    state.install_dir = local_app.empty() ? L"C:\\XyREC" : (local_app + L"\\Programs\\XyREC");
+  }
+
+  if (lpCmdLine && (wcsstr(lpCmdLine, L"--update") || wcsstr(lpCmdLine, L"--silent"))) {
+    state.silent_update = true;
+    state.chk_launch = true;
+  }
 
   PayloadFooter footer{};
   uint64_t flen = 0;
@@ -851,6 +957,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   SetTimer(hwnd, kAnimTimerId, 16, nullptr);
   ShowWindow(hwnd, SW_SHOWNORMAL);
   UpdateWindow(hwnd);
+
+  if (state.silent_update) {
+    state.page = kPageInstalling;
+    state.visual_progress = 0.04f;
+    state.target_progress.store(0.06f, std::memory_order_release);
+    state.worker = std::thread(RunInstallWorker);
+    InvalidateRect(hwnd, nullptr, FALSE);
+  }
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0)) {

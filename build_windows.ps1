@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Continue"
+﻿$ErrorActionPreference = "Continue"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Dist = Join-Path $Root "dist"
@@ -116,7 +116,10 @@ $UninstExe = Join-Path $Dist "uninstall.exe"
 if ($LASTEXITCODE -ne 0) { throw "uninstaller build failed" }
 Copy-Item -Force "$UninstTmp" "$UninstExe"
 
-Write-Host "[6/6] Compiling & packing single-file setup (release/XyREC_Setup.exe)..."
+$PubspecLine = Select-String -Path (Join-Path $Root "pubspec.yaml") -Pattern "^version:\s*([0-9.]+)" | Select-Object -First 1
+$AppVersion = if ($PubspecLine) { $PubspecLine.Matches[0].Groups[1].Value } else { "0.1.6" }
+
+Write-Host "[6/6] Compiling & packing single-file setup v$AppVersion (release/XyREC_Setup.exe)..."
 $InstSrc = Join-Path $AsciiLink "installer\installer.cpp"
 $InstStubTmp = Join-Path $BuildTmp "setup_stub.exe"
 $PackerSrc = Join-Path $AsciiLink "installer\packer.cpp"
@@ -126,6 +129,7 @@ $SetupOut = Join-Path $ReleaseDir "XyREC_Setup.exe"
 
 & "$LlvmMinGwBin\clang++.exe" `
     -std=c++17 -O2 -municode -mwindows -static `
+    "-DXYREC_VERSION_W=L\`"$AppVersion\`"" `
     "-I$(Join-Path $AsciiLink 'installer')" `
     "$InstSrc" `
     "$RunnerRes" `
