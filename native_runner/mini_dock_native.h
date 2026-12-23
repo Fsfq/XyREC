@@ -39,7 +39,7 @@ namespace detail {
 constexpr UINT_PTR kTimerAnim = 101;
 constexpr UINT_PTR kTimerPoll = 102;
 constexpr UINT_PTR kTimerLeave = 103;
-constexpr UINT kLeaveGraceMs = 220;
+constexpr UINT kLeaveGraceMs = 400;
 
 enum ButtonId {
   kBtnNone = 0,
@@ -210,8 +210,8 @@ inline void UpdateDockLayout(float t_raw, int* out_x, int* out_y, int* out_w, in
   GetMonitorInfoW(mon, &mi);
 
   float t = SmoothStep(t_raw);
-  float w_f = S(14.0f) + (S(60.0f) - S(14.0f)) * t;
-  float h_f = S(76.0f) + (S(270.0f) - S(76.0f)) * t;
+  float w_f = S(24.0f) + (S(60.0f) - S(24.0f)) * t;
+  float h_f = S(104.0f) + (S(270.0f) - S(104.0f)) * t;
   float right_gap = S(8.0f) * t;
 
   int w = std::max(8, static_cast<int>(std::lround(w_f)));
@@ -519,6 +519,7 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
         if (!g_dock->hovered) {
           g_dock->hovered = true;
+          SetTimer(hwnd, kTimerAnim, 16, nullptr);
         }
         if (g_dock->dragging) {
           POINT sp{};
@@ -531,8 +532,16 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
         float mx = static_cast<float>(GET_X_LPARAM(lp));
         float my = static_cast<float>(GET_Y_LPARAM(lp));
+        bool hover_changed = false;
         for (auto& b : g_dock->btns) {
-          b.hovered = (g_dock->expand_t > 0.72f) && b.rect.Contains(mx, my);
+          bool now_hov = (g_dock->expand_t > 0.72f) && b.rect.Contains(mx, my);
+          if (now_hov != b.hovered) {
+            b.hovered = now_hov;
+            hover_changed = true;
+          }
+        }
+        if (hover_changed) {
+          SetTimer(hwnd, kTimerAnim, 16, nullptr);
         }
       }
       return 0;
@@ -565,6 +574,14 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
       }
       return 0;
 
+    case WM_CAPTURECHANGED:
+      if (g_dock) {
+        g_dock->dragging = false;
+        g_dock->drag_moved = false;
+        g_dock->pressed_btn = kBtnNone;
+      }
+      return 0;
+
     case WM_LBUTTONUP:
       if (g_dock) {
         if (GetCapture() == hwnd) ReleaseCapture();
@@ -583,6 +600,7 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
           }
         } else if (was_drag && !moved && !g_dock->hovered) {
           g_dock->hovered = true;
+          SetTimer(hwnd, kTimerAnim, 16, nullptr);
         }
       }
       return 0;
@@ -597,11 +615,15 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         GetWindowRect(hwnd, &wr);
         if (!PtInRect(&wr, pt) && !g_dock->dragging) {
           g_dock->hovered = false;
+          SetTimer(hwnd, kTimerAnim, 16, nullptr);
         }
         return 0;
       }
       if (wp == kTimerPoll) {
         PollTelemetry();
+        if (g_dock->hovered || g_dock->expand_t > 0.0f) {
+          RenderLayeredDock();
+        }
         return 0;
       }
       if (wp == kTimerAnim) {
@@ -609,7 +631,7 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         float target = (g_dock->hovered || g_dock->dragging) ? 1.0f : 0.0f;
         float diff = target - g_dock->expand_t;
         if (std::fabs(diff) > 0.008f) {
-          g_dock->expand_t += diff * 0.24f;
+          g_dock->expand_t += diff * 0.42f;
           dirty = true;
         } else if (g_dock->expand_t != target) {
           g_dock->expand_t = target;
@@ -628,6 +650,8 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         }
         if (dirty) {
           RenderLayeredDock();
+        } else {
+          KillTimer(hwnd, kTimerAnim);
         }
         return 0;
       }
@@ -669,7 +693,7 @@ inline void EnsureCreated(HINSTANCE hinst, HWND main_hwnd, const NativeMiniDockA
   HWND hwnd = CreateWindowExW(
       WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
       kCls, L"XyREC Mini", WS_POPUP,
-      0, 0, 14, 76, nullptr, nullptr, hinst, nullptr);
+      0, 0, 24, 104, nullptr, nullptr, hinst, nullptr);
   g_dock->hwnd = hwnd;
   if (hwnd) {
     SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -702,8 +726,7 @@ inline void ShowNativeMiniDock(
   detail::PollTelemetry();
   detail::RenderLayeredDock();
   ShowWindow(detail::g_dock->hwnd, SW_SHOWNOACTIVATE);
-  SetTimer(detail::g_dock->hwnd, detail::kTimerAnim, 16, nullptr);
-  SetTimer(detail::g_dock->hwnd, detail::kTimerPoll, 250, nullptr);
+  SetTimer(detail::g_dock->hwnd, detail::kTimerPoll, 120, nullptr);
 }
 
 inline void HideNativeMiniDock() {

@@ -161,9 +161,16 @@ static const FlutterDesktopPixelBuffer* CopyPreviewPixelBuffer(
 
 static void OnRustPreviewFrameReady(void* user_data) {
   auto* bridge = static_cast<PreviewTextureBridge*>(user_data);
-  if (bridge && bridge->registrar && bridge->texture_id >= 0) {
-    FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
-        bridge->registrar, bridge->texture_id);
+  if (!bridge) return;
+  FlutterDesktopTextureRegistrarRef reg = nullptr;
+  int64_t tid = -1;
+  {
+    std::lock_guard<std::mutex> lk(bridge->mutex);
+    reg = bridge->registrar;
+    tid = bridge->texture_id;
+  }
+  if (reg && tid >= 0) {
+    FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(reg, tid);
   }
 }
 
@@ -181,8 +188,7 @@ struct AppState {
   bool force_quit = false;
   bool tray_added = false;
   NOTIFYICONDATAW tray_icon{};
-  RECT normal_rect{};
-  bool has_normal_rect = false;
+  UINT taskbar_created_msg = 0;
 };
 
 static AppState* g_app = nullptr;
@@ -261,6 +267,8 @@ static void EnsureTrayIcon(HWND hwnd, HINSTANCE hInstance) {
   if (Shell_NotifyIconW(NIM_ADD, &nid)) {
     g_app->tray_icon = nid;
     g_app->tray_added = true;
+  } else if (nid.hIcon) {
+    DestroyIcon(nid.hIcon);
   }
 }
 
@@ -268,6 +276,10 @@ static void RemoveTrayIcon() {
   if (g_app && g_app->tray_added) {
     Shell_NotifyIconW(NIM_DELETE, &g_app->tray_icon);
     g_app->tray_added = false;
+  }
+  if (g_app && g_app->tray_icon.hIcon) {
+    DestroyIcon(g_app->tray_icon.hIcon);
+    g_app->tray_icon.hIcon = nullptr;
   }
 }
 
@@ -311,15 +323,12 @@ static void SetMiniMode(HWND hwnd, bool enable) {
   }
 
   if (enable) {
-    if (!IsZoomed(hwnd) && !IsIconic(hwnd)) {
-      GetWindowRect(hwnd, &g_app->normal_rect);
-      g_app->has_normal_rect = true;
-    }
     g_app->mini_mode = true;
     if (g_app->rust.set_mini_mode) g_app->rust.set_mini_mode(1);
 
     ShowWindow(hwnd, SW_HIDE);
     SyncWindowVisible(false);
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 
     xyrec_minidock::NativeMiniDockApi dock_api{
         g_app->rust.start_recording,
@@ -364,6 +373,7 @@ static void ShowTrayMenu(HWND hwnd) {
   UINT cmd = TrackPopupMenu(
       menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_BOTTOMALIGN,
       pt.x, pt.y, 0, hwnd, nullptr);
+  PostMessageW(hwnd, WM_NULL, 0, 0);
   DestroyMenu(menu);
 
   if (cmd == ID_TRAY_SHOW) {
@@ -506,9 +516,22 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (g_app->rust.shutdown) {
           g_app->rust.shutdown();
         }
+        {
+          std::lock_guard<std::mutex> lk(g_app->preview.mutex);
+          if (g_app->preview.registrar && g_app->preview.texture_id >= 0) {
+            FlutterDesktopTextureRegistrarUnregisterExternalTexture(
+                g_app->preview.registrar, g_app->preview.texture_id, nullptr, nullptr);
+          }
+          g_app->preview.registrar = nullptr;
+          g_app->preview.texture_id = -1;
+        }
         if (g_app->controller) {
           FlutterDesktopViewControllerDestroy(g_app->controller);
           g_app->controller = nullptr;
+        }
+        if (g_app->rust.dll) {
+          FreeLibrary(g_app->rust.dll);
+          g_app->rust.dll = nullptr;
         }
       }
       PostQuitMessage(0);
@@ -516,10 +539,28 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
   }
 
+  if (g_app && g_app->taskbar_created_msg != 0 && msg == g_app->taskbar_created_msg) {
+    g_app->tray_added = false;
+    EnsureTrayIcon(hwnd, g_app->hinstance);
+    return 0;
+  }
+
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
+  const wchar_t* kClassName = L"XYREC_FLUTTER_HOST_CLASS";
+  HANDLE instance_mutex = CreateMutexW(nullptr, TRUE, L"Local\\XyREC_SingleInstance_Mutex");
+  if (instance_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    HWND existing = FindWindowW(kClassName, nullptr);
+    if (existing) {
+      ShowWindow(existing, SW_RESTORE);
+      SetForegroundWindow(existing);
+    }
+    CloseHandle(instance_mutex);
+    return 0;
+  }
+
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -529,16 +570,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
   AppState app{};
   app.hinstance = hInstance;
+  app.taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
   g_app = &app;
+
+  auto cleanup_exit = [&](int code) {
+    RemoveTrayIcon();
+    if (app.rust.shutdown) app.rust.shutdown();
+    if (app.rust.dll) FreeLibrary(app.rust.dll);
+    Gdiplus::GdiplusShutdown(gdi_token);
+    CoUninitialize();
+    if (instance_mutex) CloseHandle(instance_mutex);
+    return code;
+  };
 
   std::wstring exe_dir = GetExeDir();
   if (!app.rust.load(exe_dir)) {
     MessageBoxW(nullptr, L"Не удалось загрузить recx_engine.dll", L"XyREC", MB_ICONERROR);
-    return 1;
+    return cleanup_exit(1);
   }
   app.rust.init();
-
-  const wchar_t* kClassName = L"XYREC_FLUTTER_HOST_CLASS";
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
   wc.style = CS_HREDRAW | CS_VREDRAW;
@@ -583,7 +633,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
   if (!hwnd) {
     MessageBoxW(nullptr, L"Не удалось создать окно XyREC", L"XyREC", MB_ICONERROR);
-    return 1;
+    return cleanup_exit(1);
   }
   app.hwnd = hwnd;
 
@@ -624,7 +674,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   FlutterDesktopEngineRef engine = FlutterDesktopEngineCreate(&props);
   if (!engine) {
     MessageBoxW(nullptr, L"Не удалось создать Flutter Engine", L"XyREC", MB_ICONERROR);
-    return 1;
+    return cleanup_exit(1);
   }
 
   RECT rc{};
@@ -633,7 +683,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
       rc.right - rc.left, rc.bottom - rc.top, engine);
   if (!app.controller) {
     MessageBoxW(nullptr, L"Не удалось запустить Flutter View", L"XyREC", MB_ICONERROR);
-    return 1;
+    return cleanup_exit(1);
   }
 
   // После запуска
@@ -671,10 +721,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
       OnNextFrameCallback,
       &app);
 
-  ShowWindow(hwnd, SW_SHOW);
-  UpdateWindow(hwnd);
-  SetFocus(app.flutter_hwnd);
-
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
@@ -683,5 +729,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
   Gdiplus::GdiplusShutdown(gdi_token);
   CoUninitialize();
+  if (instance_mutex) CloseHandle(instance_mutex);
   return static_cast<int>(msg.wParam);
 }

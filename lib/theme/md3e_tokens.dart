@@ -24,39 +24,39 @@ abstract final class Md3eMotion {
       scheme == Md3eMotionScheme.expressive
           ? SpringDescription.withDampingRatio(
               mass: 1.0,
-              stiffness: 380.0,
-              ratio: 0.8,
+              stiffness: 900.0,
+              ratio: 0.9,
             )
           : SpringDescription.withDampingRatio(
               mass: 1.0,
-              stiffness: 700.0,
-              ratio: 0.9,
+              stiffness: 1400.0,
+              ratio: 0.95,
             );
 
   static SpringDescription fastSpatial(Md3eMotionScheme scheme) =>
       scheme == Md3eMotionScheme.expressive
           ? SpringDescription.withDampingRatio(
               mass: 1.0,
-              stiffness: 800.0,
-              ratio: 0.6,
+              stiffness: 1800.0,
+              ratio: 0.85,
             )
           : SpringDescription.withDampingRatio(
               mass: 1.0,
-              stiffness: 1400.0,
-              ratio: 0.9,
+              stiffness: 2400.0,
+              ratio: 0.95,
             );
 
   static SpringDescription slowSpatial(Md3eMotionScheme scheme) =>
       scheme == Md3eMotionScheme.expressive
           ? SpringDescription.withDampingRatio(
               mass: 1.0,
-              stiffness: 200.0,
-              ratio: 0.8,
+              stiffness: 600.0,
+              ratio: 0.9,
             )
           : SpringDescription.withDampingRatio(
               mass: 1.0,
-              stiffness: 300.0,
-              ratio: 0.9,
+              stiffness: 900.0,
+              ratio: 0.95,
             );
 
   static final SpringDescription defaultEffects =

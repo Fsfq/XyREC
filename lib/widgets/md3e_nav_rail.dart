@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import '../theme/md3e_tokens.dart';
 import 'spring_motion.dart';
-import 'xyrec_wordmark.dart';
 
 class NavRailDestination {
   const NavRailDestination({
@@ -88,7 +87,10 @@ class Md3eNavigationRail extends StatelessWidget {
                         if (showExpandedLayout) ...[
                           const SizedBox(width: 12),
                           Expanded(
-                            child: XyrecWordmark(
+                            child: Text(
+                              'Меню',
+                              overflow: TextOverflow.ellipsis,
+                              maxLines: 1,
                               style: Md3eTypography.emphasizedTitleMedium(ctx)
                                   .copyWith(color: cs.onSurface),
                             ),

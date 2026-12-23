@@ -5,6 +5,7 @@ import '../theme/md3e_tokens.dart';
 import '../widgets/audio_meter.dart';
 import '../widgets/md3e_button_group.dart';
 import '../widgets/md3e_shapes.dart';
+import '../widgets/md3e_slider.dart';
 import '../widgets/preview_stage.dart';
 import '../widgets/spring_motion.dart';
 
@@ -37,104 +38,101 @@ class _StudioScreenState extends State<StudioScreen> {
       children: [
         Expanded(
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 7, 12, 14),
+            padding: const EdgeInsets.fromLTRB(16, 8, 12, 16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.center,
                   children: [
-                    Padding(
-                      padding: const EdgeInsets.only(top: 3),
-                      child: SizedBox(
-                        width: 340,
-                        child: Md3eConnectedButtonGroup<CaptureMode>(
-                          enabled: !locked,
-                          height: 38,
-                          selected: cfg.mode,
-                          onSelected: controller.setMode,
-                          options: const [
-                            ConnectedGroupOption(
-                              value: CaptureMode.display,
-                              label: 'Экран',
-                              icon: Icons.desktop_windows_outlined,
-                              selectedIcon: Icons.desktop_windows_rounded,
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 340,
+                              child: Md3eConnectedButtonGroup<CaptureMode>(
+                                enabled: !locked,
+                                height: 38,
+                                selected: cfg.mode,
+                                onSelected: controller.setMode,
+                                options: const [
+                                  ConnectedGroupOption(
+                                    value: CaptureMode.display,
+                                    label: 'Экран',
+                                    icon: Icons.desktop_windows_outlined,
+                                    selectedIcon: Icons.desktop_windows_rounded,
+                                  ),
+                                  ConnectedGroupOption(
+                                    value: CaptureMode.window,
+                                    label: 'Окно',
+                                    icon: Icons.web_asset_outlined,
+                                    selectedIcon: Icons.web_asset_rounded,
+                                  ),
+                                  ConnectedGroupOption(
+                                    value: CaptureMode.audioOnly,
+                                    label: 'Аудио',
+                                    icon: Icons.graphic_eq_outlined,
+                                    selectedIcon: Icons.graphic_eq_rounded,
+                                  ),
+                                ],
+                              ),
                             ),
-                            ConnectedGroupOption(
-                              value: CaptureMode.window,
-                              label: 'Окно',
-                              icon: Icons.web_asset_outlined,
-                              selectedIcon: Icons.web_asset_rounded,
+                            const SizedBox(width: 8),
+                            _ToolbarIconButton(
+                              icon: Icons.refresh_rounded,
+                              tooltip: 'Обновить источники',
+                              onTap: controller.refreshSources,
                             ),
-                            ConnectedGroupOption(
-                              value: CaptureMode.audioOnly,
-                              label: 'Аудио',
-                              icon: Icons.graphic_eq_outlined,
-                              selectedIcon: Icons.graphic_eq_rounded,
-                            ),
+                            if (!isAudio) ...[
+                              const SizedBox(width: 8),
+                              _ToolbarIconButton(
+                                icon: controller.previewEnabled
+                                    ? Icons.visibility_rounded
+                                    : Icons.visibility_off_rounded,
+                                tooltip: controller.previewEnabled
+                                    ? 'Скрыть превью'
+                                    : 'Показать превью',
+                                selected: !controller.previewEnabled,
+                                onTap: controller.togglePreviewEnabled,
+                              ),
+                              if (controller.previewEnabled) ...[
+                                const SizedBox(width: 8),
+                                SizedBox(
+                                  width: 248,
+                                  child: Md3eConnectedButtonGroup<PreviewQuality>(
+                                    height: 36,
+                                    selected: cfg.previewQuality,
+                                    onSelected: (pq) => controller.updateConfig(
+                                      cfg.copyWith(previewQuality: pq),
+                                    ),
+                                    options: const [
+                                      ConnectedGroupOption(
+                                        value: PreviewQuality.compressed,
+                                        label: 'Сжатое',
+                                        tooltip: '640×360 минимум GPU',
+                                      ),
+                                      ConnectedGroupOption(
+                                        value: PreviewQuality.sharp,
+                                        label: 'Чёткое',
+                                        tooltip: '1280×720 чистое превью',
+                                      ),
+                                      ConnectedGroupOption(
+                                        value: PreviewQuality.exact,
+                                        label: 'Точно',
+                                        tooltip: 'Как запись: BT.709 NV12',
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ],
                           ],
                         ),
                       ),
                     ),
                     const SizedBox(width: 8),
-                    Padding(
-                      padding: const EdgeInsets.only(top: 3),
-                      child: _ToolbarIconButton(
-                        icon: Icons.refresh_rounded,
-                        tooltip: 'Обновить источники',
-                        onTap: controller.refreshSources,
-                      ),
-                    ),
-                    if (!isAudio) ...[
-                      const SizedBox(width: 6),
-                      Padding(
-                        padding: const EdgeInsets.only(top: 3),
-                        child: _ToolbarIconButton(
-                          icon: controller.previewEnabled
-                              ? Icons.visibility_rounded
-                              : Icons.visibility_off_rounded,
-                          tooltip: controller.previewEnabled
-                              ? 'Скрыть превью'
-                              : 'Показать превью',
-                          selected: !controller.previewEnabled,
-                          onTap: controller.togglePreviewEnabled,
-                        ),
-                      ),
-                      if (controller.previewEnabled) ...[
-                        const SizedBox(width: 8),
-                        Padding(
-                          padding: const EdgeInsets.only(top: 3),
-                          child: SizedBox(
-                            width: 248,
-                            child: Md3eConnectedButtonGroup<PreviewQuality>(
-                              height: 36,
-                              selected: cfg.previewQuality,
-                              onSelected: (pq) => controller.updateConfig(
-                                cfg.copyWith(previewQuality: pq),
-                              ),
-                              options: const [
-                                ConnectedGroupOption(
-                                  value: PreviewQuality.compressed,
-                                  label: 'Сжатое',
-                                  tooltip: '640×360 минимум GPU',
-                                ),
-                                ConnectedGroupOption(
-                                  value: PreviewQuality.sharp,
-                                  label: 'Чёткое',
-                                  tooltip: '1280×720 чистое превью',
-                                ),
-                                ConnectedGroupOption(
-                                  value: PreviewQuality.exact,
-                                  label: 'Как запись',
-                                  tooltip: 'WYSIWYG: масштаб + BT.709 NV12',
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      ],
-                    ],
-                    const Spacer(),
                     Tooltip(
                       message: _showInspector
                           ? 'Скрыть панель параметров'
@@ -183,7 +181,7 @@ class _StudioScreenState extends State<StudioScreen> {
           width: _showInspector ? 304 : 0,
           clipBehavior: Clip.hardEdge,
           decoration: BoxDecoration(
-            color: cs.surfaceContainerLow,
+            color: cs.surface,
             border: _showInspector
                 ? Border(left: BorderSide(color: cs.outlineVariant))
                 : null,
@@ -279,17 +277,22 @@ class _TransportBar extends StatelessWidget {
       valueListenable: controller.telemetryNotifier,
       builder: (context, tel, _) {
         final energy = math.max(tel.systemPeak, tel.micPeak);
+        final gpuShort = controller.sources.gpuName.isNotEmpty
+            ? '  ${controller.sources.gpuName}'
+            : '';
+        final dropsText =
+            tel.droppedFrames > 0 ? '  ${tel.droppedFrames} дроп' : '';
+        final resText = (tel.videoWidth > 0 && tel.videoHeight > 0)
+            ? '${tel.videoWidth}×${tel.videoHeight}  '
+            : '';
         final statusLine = tel.isActive
-            ? '${tel.encoderLabel.isEmpty ? 'Запись' : tel.encoderLabel}  ${tel.currentFps > 0 ? '${tel.currentFps.toStringAsFixed(0)} FPS' : ''}  ${formatBytes(tel.fileSizeBytes)}'
-            : '${cfg.fps} FPS  ${cfg.codec == VideoCodec.hevc ? 'HEVC' : 'H.264'}  ${(cfg.bitrateKbps / 1000).toStringAsFixed(0)} Мбит/с';
+            ? '$resText${tel.encoderLabel.isEmpty ? 'Запись' : tel.encoderLabel}  ${tel.currentFps > 0 ? '${tel.currentFps.toStringAsFixed(0)} FPS' : ''}  ${formatBytes(tel.fileSizeBytes)}$dropsText'
+            : cfg.mode == CaptureMode.audioOnly
+                ? '${cfg.audioOnlyFormat == AudioOnlyFormat.wav ? 'WAV PCM' : 'M4A AAC'}  ${cfg.audioBitrateKbps} кбит/с'
+                : '${cfg.fps} FPS  ${cfg.codec.name.toUpperCase()}  ${(cfg.bitrateKbps / 1000).toStringAsFixed(0)} Мбит/с$gpuShort';
 
-        return Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            color: cs.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(Md3eRadius.medium),
-            border: Border.all(color: cs.outlineVariant),
-          ),
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
           child: Row(
             children: [
               Expanded(
@@ -389,24 +392,72 @@ class _SourceSection extends StatelessWidget {
         ),
         const SizedBox(height: 8),
         if (cfg.mode == CaptureMode.display)
-          _StyledDropdown<int>(
-            enabled: !locked,
-            value: src.monitors.any((m) => m.id == cfg.targetId)
-                ? cfg.targetId
-                : (src.monitors.isNotEmpty ? src.monitors.first.id : null),
-            hint: 'Основной экран',
-            items: [
-              for (final m in src.monitors)
-                DropdownMenuItem(
-                  value: m.id,
-                  child: Text(m.name, overflow: TextOverflow.ellipsis),
-                ),
-            ],
-            onChanged: (v) {
-              if (v != null) {
-                controller.updateConfig(cfg.copyWith(targetId: v));
-              }
-            },
+          Container(
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(Md3eRadius.medium),
+              border: Border.all(color: cs.outlineVariant),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<int>(
+                isExpanded: true,
+                itemHeight: 48,
+                dropdownColor: cs.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(Md3eRadius.medium),
+                value: src.monitors.any((m) => m.id == cfg.targetId)
+                    ? cfg.targetId
+                    : (src.monitors.isNotEmpty ? src.monitors.first.id : null),
+                hint: const Text('Основной экран'),
+                items: [
+                  for (final m in src.monitors)
+                    DropdownMenuItem(
+                      value: m.id,
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.monitor_rounded,
+                            size: 18,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  m.name.split(' (').first,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodySmall
+                                      ?.copyWith(fontWeight: FontWeight.w600),
+                                ),
+                                Text(
+                                  '${m.width}x${m.height}, ${m.refreshHz} Гц',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .labelSmall
+                                      ?.copyWith(color: cs.onSurfaceVariant),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+                onChanged: locked
+                    ? null
+                    : (v) {
+                        if (v != null) {
+                          controller.updateConfig(cfg.copyWith(targetId: v));
+                        }
+                      },
+              ),
+            ),
           )
         else if (cfg.mode == CaptureMode.window)
           src.windows.isEmpty
@@ -531,6 +582,31 @@ class _VideoSection extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final cfg = controller.config;
     final locked = controller.telemetry.isActive;
+    final monitors = controller.sources.monitors;
+    final selectedMonitor = monitors.cast<MonitorInfo?>().firstWhere(
+          (m) => m!.id == cfg.targetId,
+          orElse: () => monitors.isNotEmpty ? monitors.first : null,
+        );
+    final rawHz = selectedMonitor?.refreshHz ?? 60;
+    final maxFps = (rawHz > 0 ? rawHz : 60).clamp(30, 240);
+    final effectiveFps = cfg.fps.clamp(15, maxFps);
+
+    final activePreset = (cfg.resolution == ResolutionPreset.native &&
+            cfg.codec == VideoCodec.hevc &&
+            cfg.bitrateKbps >= 12000 &&
+            cfg.encoderPreset == EncoderPreset.speed)
+        ? 'games'
+        : (cfg.resolution == ResolutionPreset.p1080 &&
+                cfg.codec == VideoCodec.hevc &&
+                cfg.bitrateKbps <= 7000 &&
+                cfg.fps <= 30)
+            ? 'compact'
+            : (cfg.resolution == ResolutionPreset.native &&
+                    cfg.codec == VideoCodec.h264 &&
+                    cfg.bitrateKbps >= 10000 &&
+                    cfg.encoderPreset == EncoderPreset.balanced)
+                ? 'sharp'
+                : '';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -555,30 +631,105 @@ class _VideoSection extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 10),
-        Md3eConnectedButtonGroup<int>(
+        Md3eConnectedButtonGroup<String>(
           enabled: !locked,
-          height: 34,
-          selected: cfg.fps,
-          onSelected: (fps) => controller.updateConfig(cfg.copyWith(fps: fps)),
+          height: 32,
+          selected: activePreset,
+          onSelected: (preset) {
+            switch (preset) {
+              case 'games':
+                controller.updateConfig(cfg.copyWith(
+                  resolution: ResolutionPreset.native,
+                  fps: math.min(60, maxFps),
+                  bitrateKbps: 14000,
+                  codec: VideoCodec.hevc,
+                  encoderPreset: EncoderPreset.speed,
+                ));
+              case 'compact':
+                controller.updateConfig(cfg.copyWith(
+                  resolution: ResolutionPreset.p1080,
+                  fps: math.min(30, maxFps),
+                  bitrateKbps: 6000,
+                  codec: VideoCodec.hevc,
+                  encoderPreset: EncoderPreset.balanced,
+                ));
+              case 'sharp':
+                controller.updateConfig(cfg.copyWith(
+                  resolution: ResolutionPreset.native,
+                  fps: math.min(60, maxFps),
+                  bitrateKbps: 12000,
+                  codec: VideoCodec.h264,
+                  encoderPreset: EncoderPreset.balanced,
+                ));
+            }
+          },
           options: const [
-            ConnectedGroupOption(value: 30, label: '30 FPS'),
-            ConnectedGroupOption(value: 60, label: '60 FPS'),
-            ConnectedGroupOption(value: 120, label: '120 FPS'),
+            ConnectedGroupOption(value: 'games', label: 'Игры'),
+            ConnectedGroupOption(value: 'compact', label: 'Компакт'),
+            ConnectedGroupOption(value: 'sharp', label: 'Чётко'),
           ],
         ),
-        const SizedBox(height: 8),
-        Md3eConnectedButtonGroup<ResolutionPreset>(
-          enabled: !locked,
-          height: 34,
-          selected: cfg.resolution,
-          onSelected: (res) =>
-              controller.updateConfig(cfg.copyWith(resolution: res)),
-          options: const [
-            ConnectedGroupOption(
-                value: ResolutionPreset.native, label: 'Натив'),
-            ConnectedGroupOption(value: ResolutionPreset.p1080, label: '1080p'),
-            ConnectedGroupOption(value: ResolutionPreset.p720, label: '720p'),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Text(
+              'Частота кадров',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    fontWeight: FontWeight.w600,
+                  ),
+            ),
+            const Spacer(),
+            Text(
+              '$effectiveFps / $maxFps Гц',
+              style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    color: cs.onSurface,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: Md3eTypography.tabular,
+                  ),
+            ),
           ],
+        ),
+        const SizedBox(height: 6),
+        Md3eSlider(
+          value: effectiveFps.toDouble(),
+          min: 15,
+          max: maxFps.toDouble(),
+          divisions: (maxFps - 15).clamp(1, 225),
+          trackHeight: 8.0,
+          handleHeight: 24.0,
+          onChanged: locked
+              ? null
+              : (v) => controller.updateConfig(cfg.copyWith(fps: v.round())),
+        ),
+        const SizedBox(height: 10),
+        _StyledDropdown<ResolutionPreset>(
+          enabled: !locked,
+          value: cfg.resolution,
+          hint: 'Разрешение',
+          items: const [
+            DropdownMenuItem(
+              value: ResolutionPreset.native,
+              child: Text('Натив (исходное)'),
+            ),
+            DropdownMenuItem(
+              value: ResolutionPreset.p1440,
+              child: Text('1440p (QHD)'),
+            ),
+            DropdownMenuItem(
+              value: ResolutionPreset.p1080,
+              child: Text('1080p (Full HD)'),
+            ),
+            DropdownMenuItem(
+              value: ResolutionPreset.p720,
+              child: Text('720p (HD)'),
+            ),
+          ],
+          onChanged: (res) {
+            if (res != null) {
+              controller.updateConfig(cfg.copyWith(resolution: res));
+            }
+          },
         ),
         const SizedBox(height: 8),
         Md3eConnectedButtonGroup<VideoCodec>(
@@ -588,8 +739,21 @@ class _VideoSection extends StatelessWidget {
           onSelected: (codec) =>
               controller.updateConfig(cfg.copyWith(codec: codec)),
           options: const [
-            ConnectedGroupOption(value: VideoCodec.h264, label: 'H.264'),
-            ConnectedGroupOption(value: VideoCodec.hevc, label: 'HEVC'),
+            ConnectedGroupOption(
+              value: VideoCodec.h264,
+              label: 'H.264',
+              tooltip: 'Максимальная совместимость (браузеры, соцсети, монтаж)',
+            ),
+            ConnectedGroupOption(
+              value: VideoCodec.hevc,
+              label: 'HEVC',
+              tooltip: 'Вдвое меньше размер файла при том же качестве (H.265)',
+            ),
+            ConnectedGroupOption(
+              value: VideoCodec.av1,
+              label: 'AV1',
+              tooltip: 'Максимальное сжатие (RTX 40 / RX 7000 / Arc, авто-откат на HEVC)',
+            ),
           ],
         ),
       ],
@@ -766,7 +930,8 @@ class _StyledDropdown<T> extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
           color: cs.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(Md3eRadius.small),
+          borderRadius: BorderRadius.circular(Md3eRadius.medium),
+          border: Border.all(color: cs.outlineVariant),
         ),
         child: DropdownButtonHideUnderline(
           child: DropdownButton<T>(
@@ -780,7 +945,7 @@ class _StyledDropdown<T> extends StatelessWidget {
                   ?.copyWith(color: cs.onSurfaceVariant),
             ),
             dropdownColor: cs.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(Md3eRadius.small),
+            borderRadius: BorderRadius.circular(Md3eRadius.medium),
             icon: Icon(Icons.expand_more_rounded, color: cs.onSurfaceVariant),
             style: Theme.of(context)
                 .textTheme

@@ -113,6 +113,7 @@ impl D3dContext {
             }
 
             let dxgi_device: IDXGIDevice = device.cast()?;
+            let _ = dxgi_device.SetGPUThreadPriority(5);
             let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)?;
             let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
@@ -221,8 +222,8 @@ pub struct GpuVideoConverter {
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-    output_is_nv12: bool,
-    full_range: bool,
+    cached_in_view: std::cell::RefCell<Option<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>>,
+    cached_out_view: std::cell::RefCell<Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
 }
 
 impl GpuVideoConverter {
@@ -307,8 +308,8 @@ impl GpuVideoConverter {
                 src_h,
                 dst_w,
                 dst_h,
-                output_is_nv12,
-                full_range,
+                cached_in_view: std::cell::RefCell::new(None),
+                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(8)),
             })
         }
     }
@@ -384,8 +385,8 @@ impl GpuVideoConverter {
                 src_h,
                 dst_w,
                 dst_h,
-                output_is_nv12: false,
-                full_range,
+                cached_in_view: std::cell::RefCell::new(None),
+                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(8)),
             })
         }
     }
@@ -401,41 +402,96 @@ pub fn blt_convert(
     dst_texture: &ID3D11Texture2D,
 ) -> windows::core::Result<()> {
     unsafe {
-        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
+        let src_ptr = windows::core::Interface::as_raw(src_texture) as usize;
+        let in_view = {
+            let mut cache = conv.cached_in_view.borrow_mut();
+            if let Some((ptr, _, view)) = cache.as_ref() {
+                if *ptr == src_ptr {
+                    view.clone()
+                } else {
+                    *cache = None;
+                    drop(cache);
+                    let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                            Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                                MipSlice: 0,
+                                ArraySlice: 0,
+                            },
+                        },
+                    };
+                    let mut v: Option<ID3D11VideoProcessorInputView> = None;
+                    conv.video_device.CreateVideoProcessorInputView(
+                        src_texture,
+                        &conv.enumerator,
+                        &in_desc,
+                        Some(&mut v),
+                    )?;
+                    let v = v.ok_or_else(windows::core::Error::from_thread)?;
+                    *conv.cached_in_view.borrow_mut() = Some((src_ptr, src_texture.clone(), v.clone()));
+                    v
+                }
+            } else {
+                drop(cache);
+                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                let mut v: Option<ID3D11VideoProcessorInputView> = None;
+                conv.video_device.CreateVideoProcessorInputView(
+                    src_texture,
+                    &conv.enumerator,
+                    &in_desc,
+                    Some(&mut v),
+                )?;
+                let v = v.ok_or_else(windows::core::Error::from_thread)?;
+                *conv.cached_in_view.borrow_mut() = Some((src_ptr, src_texture.clone(), v.clone()));
+                v
+            }
         };
-        let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
-        conv.video_device.CreateVideoProcessorInputView(
-            src_texture,
-            &conv.enumerator,
-            &in_desc,
-            Some(&mut in_view),
-        )?;
-        let in_view = in_view.ok_or_else(windows::core::Error::from_thread)?;
 
-        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
-                    MipSlice: 0,
-                },
-            },
+        let dst_ptr = windows::core::Interface::as_raw(dst_texture) as usize;
+        let out_view = {
+            let found = conv
+                .cached_out_view
+                .borrow()
+                .iter()
+                .find(|(ptr, _, _)| *ptr == dst_ptr)
+                .map(|(_, _, v)| v.clone());
+            if let Some(view) = found {
+                view
+            } else {
+                let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
+                            MipSlice: 0,
+                        },
+                    },
+                };
+                let mut v: Option<ID3D11VideoProcessorOutputView> = None;
+                conv.video_device.CreateVideoProcessorOutputView(
+                    dst_texture,
+                    &conv.enumerator,
+                    &out_desc,
+                    Some(&mut v),
+                )?;
+                let v = v.ok_or_else(windows::core::Error::from_thread)?;
+                let mut cache = conv.cached_out_view.borrow_mut();
+                if cache.len() >= 8 {
+                    cache.clear();
+                }
+                cache.push((dst_ptr, dst_texture.clone(), v.clone()));
+                v
+            }
         };
-        let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-        conv.video_device.CreateVideoProcessorOutputView(
-            dst_texture,
-            &conv.enumerator,
-            &out_desc,
-            Some(&mut out_view),
-        )?;
-        let out_view = out_view.ok_or_else(windows::core::Error::from_thread)?;
 
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
@@ -482,23 +538,14 @@ pub fn readback_bgra_to_rgba(
 
         let src_base = mapped.pData as *const u8;
         let pitch = mapped.RowPitch as usize;
-        let pixels_per_row = width as usize;
         for y in 0..(height as usize) {
-            let src_u32 = std::slice::from_raw_parts(
-                src_base.add(y * pitch) as *const u32,
-                pixels_per_row,
-            );
-            let dst_u32 = std::slice::from_raw_parts_mut(
-                out_rgba.as_mut_ptr().add(y * row_bytes) as *mut u32,
-                pixels_per_row,
-            );
-            for (s, d) in src_u32.iter().zip(dst_u32.iter_mut()) {
-                let p = *s;
-                // BGRA -> RGBA
-                *d = 0xFF00_0000
-                    | ((p & 0x00FF_0000) >> 16)
-                    | (p & 0x0000_FF00)
-                    | ((p & 0x0000_00FF) << 16);
+            let src_row = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
+            let dst_row = &mut out_rgba[y * row_bytes..(y + 1) * row_bytes];
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
             }
         }
 
@@ -627,6 +674,8 @@ fn copy_bgra_to_clipboard(width: u32, height: u32, bgra_top_down: &[u8]) {
                 if SetClipboardData(CF_DIB_FMT, Some(HANDLE(hmem.0))).is_err() {
                     let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
                 }
+            } else {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
             }
         }
         let _ = CloseClipboard();

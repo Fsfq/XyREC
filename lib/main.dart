@@ -6,7 +6,6 @@ import 'screens/studio_screen.dart';
 import 'theme/md3e_theme.dart';
 import 'theme/md3e_tokens.dart';
 import 'widgets/md3e_nav_rail.dart';
-import 'widgets/mini_dock.dart';
 import 'widgets/window_titlebar.dart';
 
 void main() {
@@ -40,21 +39,19 @@ class _RecXAppState extends State<RecXApp> {
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _controller,
-      builder: (context, _) {
-        return Md3eMotionProvider(
-          scheme: _controller.motionScheme,
-          child: MaterialApp(
-            title: 'XyREC',
-            debugShowCheckedModeBanner: false,
-            theme: _theme,
-            home: _controller.miniMode
-                ? MiniDock(controller: _controller)
-                : _RecXShell(controller: _controller),
-          ),
-        );
-      },
+    return MaterialApp(
+      title: 'XyREC',
+      debugShowCheckedModeBanner: false,
+      theme: _theme,
+      home: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          return Md3eMotionProvider(
+            scheme: _controller.motionScheme,
+            child: _RecXShell(controller: _controller),
+          );
+        },
+      ),
     );
   }
 }

@@ -19,6 +19,7 @@ impl Default for CaptureMode {
 pub enum VideoCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl Default for VideoCodec {
@@ -128,6 +129,7 @@ pub struct RecordingConfig {
     pub mic_device_id: String,
     pub system_volume: f32,
     pub mic_volume: f32,
+    pub mic_noise_suppression: bool,
     pub audio_bitrate_kbps: u32,
     pub audio_only_format: AudioOnlyFormat,
     pub output_dir: String,
@@ -146,6 +148,14 @@ pub struct RecordingConfig {
     pub close_to_tray: bool,
     pub preview_quality: PreviewQuality,
     pub countdown_sec: u32,
+    pub hotkey_record_vk: u32,
+    pub hotkey_pause_vk: u32,
+    pub hotkey_shot_vk: u32,
+    pub separate_audio_tracks: bool,
+    pub region_x: i32,
+    pub region_y: i32,
+    pub region_w: u32,
+    pub region_h: u32,
 }
 
 impl Default for RecordingConfig {
@@ -154,7 +164,7 @@ impl Default for RecordingConfig {
             mode: CaptureMode::Display,
             target_id: 0,
             fps: 60,
-            bitrate_kbps: 16_000,
+            bitrate_kbps: 8_000,
             codec: VideoCodec::H264,
             resolution: ResolutionPreset::Native,
             hardware_encoder: true,
@@ -166,6 +176,7 @@ impl Default for RecordingConfig {
             mic_device_id: String::new(),
             system_volume: 1.0,
             mic_volume: 1.0,
+            mic_noise_suppression: true,
             audio_bitrate_kbps: 192,
             audio_only_format: AudioOnlyFormat::M4a,
             output_dir: String::new(),
@@ -180,10 +191,18 @@ impl Default for RecordingConfig {
             rate_control: RateControlMode::Vbr,
             quality: 85,
             keyframe_interval_sec: 2,
-            encoder_preset: EncoderPreset::Quality,
+            encoder_preset: EncoderPreset::Balanced,
             close_to_tray: true,
             preview_quality: PreviewQuality::Sharp,
             countdown_sec: 0,
+            hotkey_record_vk: 0x78,
+            hotkey_pause_vk: 0x79,
+            hotkey_shot_vk: 0x7A,
+            separate_audio_tracks: false,
+            region_x: 0,
+            region_y: 0,
+            region_w: 1280,
+            region_h: 720,
         }
     }
 }

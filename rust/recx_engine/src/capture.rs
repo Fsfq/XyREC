@@ -32,9 +32,10 @@ impl<T> SendCom<T> {
 }
 
 struct SharedFrameState {
-    latest_tex: Option<SendCom<ID3D11Texture2D>>,
-    width: u32,
-    height: u32,
+    slots: [Option<SendCom<ID3D11Texture2D>>; 2],
+    sizes: [(u32, u32); 2],
+    write_idx: usize,
+    read_idx: Option<usize>,
     pool_size: SizeInt32,
 }
 
@@ -65,7 +66,7 @@ impl WgcCapture {
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &d3d.winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            3,
             size,
         )?;
 
@@ -76,9 +77,10 @@ impl WgcCapture {
         }
 
         let frame_state = Arc::new(Mutex::new(SharedFrameState {
-            latest_tex: None,
-            width: init_w,
-            height: init_h,
+            slots: [None, None],
+            sizes: [(init_w, init_h), (init_w, init_h)],
+            write_idx: 0,
+            read_idx: None,
             pool_size: size,
         }));
         let frame_seq = Arc::new(AtomicU64::new(0));
@@ -119,9 +121,9 @@ impl WgcCapture {
                         let h = desc.Height.max(16);
 
                         if let Ok(mut guard) = cb_state.lock() {
-                            let need_alloc = guard.latest_tex.is_none()
-                                || guard.width != w
-                                || guard.height != h;
+                            let w_idx = guard.write_idx;
+                            let need_alloc = guard.slots[w_idx].is_none()
+                                || guard.sizes[w_idx] != (w, h);
                             if need_alloc {
                                 let dst_desc = D3D11_TEXTURE2D_DESC {
                                     Width: w,
@@ -146,16 +148,19 @@ impl WgcCapture {
                                 }
                                 .is_ok()
                                 {
-                                    guard.latest_tex = dst.map(SendCom);
-                                    guard.width = w;
-                                    guard.height = h;
+                                    guard.slots[w_idx] = dst.map(SendCom);
+                                    guard.sizes[w_idx] = (w, h);
                                 }
                             }
-                            if let Some(ref dst_tex) = guard.latest_tex {
-                                unsafe {
-                                    cb_ctx.get().CopyResource(dst_tex.get(), &src_tex);
+                            if guard.sizes[w_idx] == (w, h) {
+                                if let Some(ref dst_tex) = guard.slots[w_idx] {
+                                    unsafe {
+                                        cb_ctx.get().CopyResource(dst_tex.get(), &src_tex);
+                                    }
+                                    guard.read_idx = Some(w_idx);
+                                    guard.write_idx = 1 - w_idx;
+                                    cb_seq.fetch_add(1, Ordering::Release);
                                 }
-                                cb_seq.fetch_add(1, Ordering::Release);
                             }
 
                             if content_size.Width > 0
@@ -203,8 +208,10 @@ impl WgcCapture {
 
     pub fn latest_texture(&self) -> Option<(ID3D11Texture2D, u32, u32)> {
         let guard = self.frame_state.lock().ok()?;
-        let tex = guard.latest_tex.as_ref()?.0.clone();
-        Some((tex, guard.width, guard.height))
+        let r_idx = guard.read_idx?;
+        let tex = guard.slots[r_idx].as_ref()?.0.clone();
+        let (w, h) = guard.sizes[r_idx];
+        Some((tex, w, h))
     }
 }
 

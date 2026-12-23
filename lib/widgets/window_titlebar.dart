@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../ffi/recx_controller.dart';
+import '../services/update_service.dart';
 import '../theme/md3e_tokens.dart';
 import 'spring_motion.dart';
 import 'xyrec_wordmark.dart';
@@ -16,40 +17,54 @@ class RecXWindowTitleBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
 
-    return GestureDetector(
-      behavior: HitTestBehavior.translucent,
-      onPanStart: (_) => controller.windowStartDrag(),
-      onDoubleTap: controller.windowToggleMaximize,
-      child: Container(
-        height: 44,
-        color: cs.surface,
-        padding: const EdgeInsets.only(left: 18, right: 8),
-        child: Row(
-          children: [
-            XyrecWordmark(
-              style: Md3eTypography.emphasizedTitleSmall(context).copyWith(
-                color: cs.onSurface,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              '0.1.4 Alpha',
-              style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.72),
-                    fontWeight: FontWeight.w500,
-                  ),
-            ),
-            const Spacer(),
-            ValueListenableBuilder<TelemetrySnapshot>(
-              valueListenable: controller.telemetryNotifier,
-              builder: (ctx, tel, _) => Text(
-                '${tel.processCpuPct.toStringAsFixed(1)}% CPU   ${tel.processRamMb.toStringAsFixed(0)} МБ   ${tel.diskFreeGb.toStringAsFixed(1)} ГБ свободно',
-                style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                      fontFeatures: Md3eTypography.tabular,
+    return Container(
+      height: 44,
+      color: cs.surface,
+      padding: const EdgeInsets.only(left: 16, right: 8),
+      child: Row(
+        children: [
+          Expanded(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onPanStart: (_) => controller.windowStartDrag(),
+              onDoubleTap: controller.windowToggleMaximize,
+              child: Row(
+                children: [
+                  XyrecWordmark(
+                    style: Md3eTypography.emphasizedTitleSmall(context).copyWith(
+                      color: cs.onSurface,
                     ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    kAppVersion,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                          fontWeight: FontWeight.w500,
+                        ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: ValueListenableBuilder<TelemetrySnapshot>(
+                        valueListenable: controller.telemetryNotifier,
+                        builder: (ctx, tel, _) => Text(
+                          '${tel.processCpuPct.toStringAsFixed(1)}% CPU   ${tel.processRamMb.toStringAsFixed(0)} МБ   ${tel.diskFreeGb.toStringAsFixed(1)} ГБ свободно',
+                          overflow: TextOverflow.ellipsis,
+                          maxLines: 1,
+                          style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                                fontFeatures: Md3eTypography.tabular,
+                              ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
+          ),
             const SizedBox(width: 12),
             _WindowButton(
               icon: Icons.dock_rounded,
@@ -78,7 +93,6 @@ class RecXWindowTitleBar extends StatelessWidget {
               onTap: controller.windowClose,
             ),
           ],
-        ),
       ),
     );
   }

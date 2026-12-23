@@ -5,7 +5,7 @@ use std::thread;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_F10, VK_F11, VK_F9,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, PostThreadMessageW, MSG, WM_HOTKEY, WM_QUIT,
@@ -22,7 +22,7 @@ pub struct HotkeyListener {
 }
 
 impl HotkeyListener {
-    pub fn start() -> Self {
+    pub fn start_with(rec_vk: u32, pause_vk: u32, shot_vk: u32) -> Self {
         let pending = Arc::new(AtomicI32::new(HK_NONE));
         let thread_id = Arc::new(AtomicU32::new(0));
 
@@ -31,9 +31,15 @@ impl HotkeyListener {
 
         thread::spawn(move || unsafe {
             tid_clone.store(GetCurrentThreadId(), Ordering::Release);
-            let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_TOGGLE_RECORD, HOT_KEY_MODIFIERS(0), VK_F9.0 as u32);
-            let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_TOGGLE_PAUSE, HOT_KEY_MODIFIERS(0), VK_F10.0 as u32);
-            let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_SCREENSHOT, HOT_KEY_MODIFIERS(0), VK_F11.0 as u32);
+            if rec_vk != 0 {
+                let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_TOGGLE_RECORD, HOT_KEY_MODIFIERS(0), rec_vk);
+            }
+            if pause_vk != 0 {
+                let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_TOGGLE_PAUSE, HOT_KEY_MODIFIERS(0), pause_vk);
+            }
+            if shot_vk != 0 {
+                let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_SCREENSHOT, HOT_KEY_MODIFIERS(0), shot_vk);
+            }
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -64,5 +70,11 @@ impl HotkeyListener {
                 let _ = PostThreadMessageW(tid, WM_QUIT, Default::default(), Default::default());
             }
         }
+    }
+}
+
+impl Drop for HotkeyListener {
+    fn drop(&mut self) {
+        self.stop();
     }
 }

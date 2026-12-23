@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/services.dart';
 import '../theme/md3e_tokens.dart';
 
 enum SpringRole {
@@ -181,6 +182,7 @@ class ExpressivePressable extends StatefulWidget {
 class _ExpressivePressableState extends State<ExpressivePressable> {
   bool _hovered = false;
   bool _pressed = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -193,13 +195,26 @@ class _ExpressivePressableState extends State<ExpressivePressable> {
                 ? widget.hoverScale
                 : 1.0;
 
-    Widget content = MouseRegion(
-      cursor: active ? widget.cursor : SystemMouseCursors.basic,
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() {
-        _hovered = false;
-        _pressed = false;
+    Widget content = FocusableActionDetector(
+      enabled: active,
+      mouseCursor: active ? widget.cursor : SystemMouseCursors.forbidden,
+      onShowFocusHighlight: (v) => setState(() => _focused = v),
+      onShowHoverHighlight: (v) => setState(() {
+        _hovered = v;
+        if (!v) _pressed = false;
       }),
+      shortcuts: const <ShortcutActivator, Intent>{
+        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+      },
+      actions: <Type, Action<Intent>>{
+        ActivateIntent: CallbackAction<ActivateIntent>(
+          onInvoke: (_) {
+            if (active) widget.onTap?.call();
+            return null;
+          },
+        ),
+      },
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTapDown: active ? (_) => setState(() => _pressed = true) : null,
@@ -210,14 +225,25 @@ class _ExpressivePressableState extends State<ExpressivePressable> {
               }
             : null,
         onTapCancel: active ? () => setState(() => _pressed = false) : null,
-        child: SpringValue(
-          target: targetScale,
-          role: SpringRole.fastSpatial,
-          builder: (ctx, scale, child) => Transform.scale(
-            scale: scale,
-            child: child,
+        child: Container(
+          decoration: _focused
+              ? BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: Theme.of(context).colorScheme.primary,
+                    width: 2,
+                  ),
+                )
+              : null,
+          child: SpringValue(
+            target: targetScale,
+            role: SpringRole.fastSpatial,
+            builder: (ctx, scale, child) => Transform.scale(
+              scale: scale,
+              child: child,
+            ),
+            child: widget.builder(context, _hovered && active, _pressed && active),
           ),
-          child: widget.builder(context, _hovered && active, _pressed && active),
         ),
       ),
     );

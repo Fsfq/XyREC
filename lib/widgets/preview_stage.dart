@@ -70,7 +70,10 @@ class PreviewStage extends StatelessWidget {
                                         tel.previewWidth / tel.previewHeight,
                                     child: Texture(
                                       textureId: controller.previewTextureId,
-                                      filterQuality: FilterQuality.medium,
+                                      filterQuality: controller.config.previewQuality ==
+                                              PreviewQuality.exact
+                                          ? FilterQuality.high
+                                          : FilterQuality.medium,
                                     ),
                                   ),
                                 )

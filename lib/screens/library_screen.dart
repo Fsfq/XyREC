@@ -31,30 +31,36 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }).toList();
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 16, 24, 20),
+      padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Библиотека записей',
-                    style: Md3eTypography.emphasizedHeadlineSmall(context),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    widget.controller.config.outputDir,
-                    style: Theme.of(context)
-                        .textTheme
-                        .bodySmall
-                        ?.copyWith(color: cs.onSurfaceVariant),
-                  ),
-                ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Библиотека записей',
+                      style: Md3eTypography.emphasizedHeadlineSmall(context),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      widget.controller.config.outputDir.isEmpty
+                          ? 'Папка по умолчанию'
+                          : widget.controller.config.outputDir,
+                      overflow: TextOverflow.ellipsis,
+                      maxLines: 1,
+                      style: Theme.of(context)
+                          .textTheme
+                          .bodySmall
+                          ?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                  ],
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 16),
               FilledButton.tonalIcon(
                 onPressed: widget.controller.openOutputFolder,
                 icon: const Icon(Icons.folder_open_rounded, size: 18),
@@ -69,27 +75,24 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ],
           ),
           const SizedBox(height: 16),
-          SizedBox(
-            width: 440,
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: SizedBox(
-                width: 460,
-                child: Md3eConnectedButtonGroup<_LibraryFilter>(
-                  height: 38,
-                  selected: _filter,
-                  onSelected: (f) => setState(() => _filter = f),
-                  options: const [
-                    ConnectedGroupOption(
-                        value: _LibraryFilter.all, label: 'Все'),
-                    ConnectedGroupOption(
-                        value: _LibraryFilter.video, label: 'Видео'),
-                    ConnectedGroupOption(
-                        value: _LibraryFilter.audio, label: 'Аудио'),
-                    ConnectedGroupOption(
-                        value: _LibraryFilter.image, label: 'Скриншоты'),
-                  ],
-                ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 460),
+              child: Md3eConnectedButtonGroup<_LibraryFilter>(
+                height: 38,
+                selected: _filter,
+                onSelected: (f) => setState(() => _filter = f),
+                options: const [
+                  ConnectedGroupOption(
+                      value: _LibraryFilter.all, label: 'Все'),
+                  ConnectedGroupOption(
+                      value: _LibraryFilter.video, label: 'Видео'),
+                  ConnectedGroupOption(
+                      value: _LibraryFilter.audio, label: 'Аудио'),
+                  ConnectedGroupOption(
+                      value: _LibraryFilter.image, label: 'Скриншоты'),
+                ],
               ),
             ),
           ),
@@ -99,20 +102,42 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 ? _EmptyLibrary(isAll: _filter == _LibraryFilter.all)
                 : ListView.separated(
                     itemCount: filtered.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 10),
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
                     itemBuilder: (ctx, i) => _RecordingTile(
                       entry: filtered[i],
                       onPlay: () => widget.controller.openFile(filtered[i].path),
                       onReveal: () =>
                           widget.controller.revealInExplorer(filtered[i].path),
-                      onDelete: () =>
-                          widget.controller.deleteRecording(filtered[i]),
+                      onDelete: () => _confirmDelete(ctx, filtered[i]),
                     ),
                   ),
           ),
         ],
       ),
     );
+  }
+
+  Future<void> _confirmDelete(BuildContext context, RecordingEntry entry) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Удалить запись?'),
+        content: Text('Файл «${entry.filename}» будет удалён безвозвратно.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Удалить'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      widget.controller.deleteRecording(entry);
+    }
   }
 }
 

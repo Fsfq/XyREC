@@ -98,11 +98,17 @@ pub fn generate_output_path(dir: &str, prefix: &str, ext: &str) -> PathBuf {
     };
 
     let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let name = format!(
-        "{}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.{}",
-        prefix, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ext
+    let stem = format!(
+        "{}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        prefix, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     );
-    base.join(name)
+    let mut candidate = base.join(format!("{}.{}", stem, ext));
+    let mut suffix = 1u32;
+    while candidate.exists() && suffix < 1000 {
+        candidate = base.join(format!("{}_{}.{}", stem, suffix, ext));
+        suffix += 1;
+    }
+    candidate
 }
 
 pub fn list_recordings(dir: &str) -> Vec<RecordingEntry> {

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../ffi/recx_controller.dart';
+import '../services/update_service.dart';
 import '../theme/md3e_tokens.dart';
 import '../widgets/md3e_button_group.dart';
 import '../widgets/md3e_slider.dart';
@@ -338,7 +339,16 @@ class SettingsScreen extends StatelessWidget {
                   onChanged: (id) =>
                       controller.updateConfig(cfg.copyWith(micDeviceId: id)),
                 ),
-                const SizedBox(height: 14),
+                const Divider(height: 24),
+                _SwitchRow(
+                  title: 'Шумоподавление микрофона',
+                  subtitle: 'Фильтр гула 85 Гц и адаптивное подавление фона',
+                  value: cfg.micNoiseSuppression,
+                  enabled: true,
+                  onChanged: (v) => controller
+                      .updateConfig(cfg.copyWith(micNoiseSuppression: v)),
+                ),
+                const SizedBox(height: 16),
                 Text(
                   'Битрейт AAC (48 кГц стерео)',
                   style: Theme.of(context)
@@ -380,7 +390,9 @@ class SettingsScreen extends StatelessWidget {
                           borderRadius: BorderRadius.circular(Md3eRadius.large),
                         ),
                         child: Text(
-                          cfg.outputDir,
+                          cfg.outputDir.isEmpty
+                              ? 'Папка по умолчанию'
+                              : cfg.outputDir,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.bodyMedium,
@@ -407,9 +419,154 @@ class SettingsScreen extends StatelessWidget {
                 ),
               ],
             ),
+
+            const SizedBox(height: 16),
+
+            _UpdateCard(controller: controller),
           ],
         ),
       ),
+    );
+  }
+}
+
+class _UpdateCard extends StatefulWidget {
+  const _UpdateCard({required this.controller});
+  final RecXController controller;
+
+  @override
+  State<_UpdateCard> createState() => _UpdateCardState();
+}
+
+class _UpdateCardState extends State<_UpdateCard> {
+  bool _checking = false;
+  bool _downloading = false;
+  double _progress = 0;
+  String? _status;
+  UpdateInfo? _update;
+
+  Future<void> _check() async {
+    if (_checking || _downloading) return;
+    setState(() {
+      _checking = true;
+      _status = null;
+    });
+    try {
+      final info = await UpdateService.checkLatest();
+      if (!mounted) return;
+      setState(() {
+        _update = info;
+        _status = info == null
+            ? 'Установлена последняя версия ($kAppVersion)'
+            : 'Доступна версия ${info.tagName}';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _status = 'Не удалось проверить обновления');
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  Future<void> _install() async {
+    final info = _update;
+    if (info == null || _downloading) return;
+    final url = info.setupDownloadUrl;
+    if (url == null || url.isEmpty) {
+      widget.controller.openFile(info.htmlUrl);
+      return;
+    }
+    setState(() {
+      _downloading = true;
+      _progress = 0;
+      _status = 'Загрузка ${info.tagName}...';
+    });
+    try {
+      final file = await UpdateService.downloadInstaller(
+        url,
+        onProgress: (p) {
+          if (mounted) setState(() => _progress = p);
+        },
+      );
+      await UpdateService.runInstaller(file);
+      widget.controller.forceQuit();
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _status = 'Ошибка загрузки обновления';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final update = _update;
+    return _SettingsCard(
+      icon: Icons.system_update_rounded,
+      title: 'Обновления',
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'XyREC $kAppVersion',
+                    style: Md3eTypography.emphasizedTitleSmall(context),
+                  ),
+                  if (_status != null) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      _status!,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                            color: update != null
+                                ? cs.primary
+                                : cs.onSurfaceVariant,
+                          ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            if (update == null)
+              FilledButton.tonalIcon(
+                onPressed: _checking ? null : _check,
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: Text(_checking ? 'Проверка...' : 'Проверить'),
+              )
+            else
+              FilledButton.icon(
+                onPressed: _downloading ? null : _install,
+                icon: const Icon(Icons.download_rounded, size: 18),
+                label: Text(_downloading
+                    ? '${(_progress * 100).round()}%'
+                    : 'Установить'),
+              ),
+          ],
+        ),
+        if (_downloading) ...[
+          const SizedBox(height: 12),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(Md3eRadius.full),
+            child: LinearProgressIndicator(value: _progress > 0 ? _progress : null),
+          ),
+        ],
+        if (update != null && update.releaseNotes.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Text(
+            update.releaseNotes,
+            maxLines: 6,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+          ),
+        ],
+      ],
     );
   }
 }
@@ -429,20 +586,26 @@ class _SettingsCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Container(
-      padding: const EdgeInsets.all(18),
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(Md3eRadius.medium),
+        borderRadius: BorderRadius.circular(Md3eRadius.large),
         border: Border.all(color: cs.outlineVariant),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            title,
-            style: Md3eTypography.emphasizedTitleMedium(context),
+          Row(
+            children: [
+              Icon(icon, size: 18, color: cs.onSurfaceVariant),
+              const SizedBox(width: 8),
+              Text(
+                title,
+                style: Md3eTypography.emphasizedTitleMedium(context),
+              ),
+            ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 16),
           ...children,
         ],
       ),

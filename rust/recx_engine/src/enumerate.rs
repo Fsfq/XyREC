@@ -240,7 +240,16 @@ fn get_process_name(pid: u32) -> Option<String> {
 pub fn list_audio_devices(flow: EDataFlow) -> Vec<AudioDeviceInfo> {
     let mut devices = Vec::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { windows::Win32::System::Com::CoUninitialize(); }
+                }
+            }
+        }
+        let _com_guard = ComGuard(com_hr.is_ok());
         let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
@@ -303,7 +312,7 @@ pub fn list_gpu_adapters() -> Vec<GpuAdapterInfo> {
             while let Ok(adapter) = factory.EnumAdapters1(idx) {
                 if let Ok(desc) = adapter.GetDesc1() {
                     // Пропуск WARP
-                    if (desc.Flags & 2) == 0 {
+                    if (desc.Flags & windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
                         let len = desc
                             .Description
                             .iter()

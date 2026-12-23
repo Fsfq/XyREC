@@ -6,7 +6,7 @@ import 'recx_bindings.dart';
 
 enum CaptureMode { display, window, audioOnly }
 
-enum VideoCodec { h264, hevc }
+enum VideoCodec { h264, hevc, av1 }
 
 enum ResolutionPreset { native, p1440, p1080, p720 }
 
@@ -27,7 +27,7 @@ class RecordingConfig {
     this.mode = CaptureMode.display,
     this.targetId = 0,
     this.fps = 60,
-    this.bitrateKbps = 16000,
+    this.bitrateKbps = 8000,
     this.codec = VideoCodec.h264,
     this.resolution = ResolutionPreset.native,
     this.hardwareEncoder = true,
@@ -39,6 +39,7 @@ class RecordingConfig {
     this.micDeviceId = '',
     this.systemVolume = 1.0,
     this.micVolume = 1.0,
+    this.micNoiseSuppression = true,
     this.audioBitrateKbps = 192,
     this.audioOnlyFormat = AudioOnlyFormat.m4a,
     this.outputDir = '',
@@ -53,10 +54,14 @@ class RecordingConfig {
     this.rateControl = RateControlMode.vbr,
     this.quality = 85,
     this.keyframeIntervalSec = 2,
-    this.encoderPreset = EncoderPreset.quality,
+    this.encoderPreset = EncoderPreset.balanced,
     this.closeToTray = true,
     this.previewQuality = PreviewQuality.sharp,
     this.countdownSec = 0,
+    this.hotkeyRecordVk = 0x78,
+    this.hotkeyPauseVk = 0x79,
+    this.hotkeyShotVk = 0x7A,
+    this.separateAudioTracks = false,
   });
 
   final CaptureMode mode;
@@ -74,6 +79,7 @@ class RecordingConfig {
   final String micDeviceId;
   final double systemVolume;
   final double micVolume;
+  final bool micNoiseSuppression;
   final int audioBitrateKbps;
   final AudioOnlyFormat audioOnlyFormat;
   final String outputDir;
@@ -92,6 +98,10 @@ class RecordingConfig {
   final bool closeToTray;
   final PreviewQuality previewQuality;
   final int countdownSec;
+  final int hotkeyRecordVk;
+  final int hotkeyPauseVk;
+  final int hotkeyShotVk;
+  final bool separateAudioTracks;
 
   RecordingConfig copyWith({
     CaptureMode? mode,
@@ -109,6 +119,7 @@ class RecordingConfig {
     String? micDeviceId,
     double? systemVolume,
     double? micVolume,
+    bool? micNoiseSuppression,
     int? audioBitrateKbps,
     AudioOnlyFormat? audioOnlyFormat,
     String? outputDir,
@@ -127,6 +138,10 @@ class RecordingConfig {
     bool? closeToTray,
     PreviewQuality? previewQuality,
     int? countdownSec,
+    int? hotkeyRecordVk,
+    int? hotkeyPauseVk,
+    int? hotkeyShotVk,
+    bool? separateAudioTracks,
   }) {
     return RecordingConfig(
       mode: mode ?? this.mode,
@@ -144,6 +159,7 @@ class RecordingConfig {
       micDeviceId: micDeviceId ?? this.micDeviceId,
       systemVolume: systemVolume ?? this.systemVolume,
       micVolume: micVolume ?? this.micVolume,
+      micNoiseSuppression: micNoiseSuppression ?? this.micNoiseSuppression,
       audioBitrateKbps: audioBitrateKbps ?? this.audioBitrateKbps,
       audioOnlyFormat: audioOnlyFormat ?? this.audioOnlyFormat,
       outputDir: outputDir ?? this.outputDir,
@@ -163,6 +179,10 @@ class RecordingConfig {
       closeToTray: closeToTray ?? this.closeToTray,
       previewQuality: previewQuality ?? this.previewQuality,
       countdownSec: countdownSec ?? this.countdownSec,
+      hotkeyRecordVk: hotkeyRecordVk ?? this.hotkeyRecordVk,
+      hotkeyPauseVk: hotkeyPauseVk ?? this.hotkeyPauseVk,
+      hotkeyShotVk: hotkeyShotVk ?? this.hotkeyShotVk,
+      separateAudioTracks: separateAudioTracks ?? this.separateAudioTracks,
     );
   }
 
@@ -175,8 +195,12 @@ class RecordingConfig {
       },
       targetId: (j['target_id'] as num?)?.toInt() ?? 0,
       fps: (j['fps'] as num?)?.toInt() ?? 60,
-      bitrateKbps: (j['bitrate_kbps'] as num?)?.toInt() ?? 16000,
-      codec: j['codec'] == 'hevc' ? VideoCodec.hevc : VideoCodec.h264,
+      bitrateKbps: (j['bitrate_kbps'] as num?)?.toInt() ?? 8000,
+      codec: switch (j['codec']) {
+        'hevc' => VideoCodec.hevc,
+        'av1' => VideoCodec.av1,
+        _ => VideoCodec.h264,
+      },
       resolution: switch (j['resolution']) {
         'p1440' => ResolutionPreset.p1440,
         'p1080' => ResolutionPreset.p1080,
@@ -192,6 +216,7 @@ class RecordingConfig {
       micDeviceId: j['mic_device_id'] as String? ?? '',
       systemVolume: (j['system_volume'] as num?)?.toDouble() ?? 1.0,
       micVolume: (j['mic_volume'] as num?)?.toDouble() ?? 1.0,
+      micNoiseSuppression: j['mic_noise_suppression'] as bool? ?? true,
       audioBitrateKbps: (j['audio_bitrate_kbps'] as num?)?.toInt() ?? 192,
       audioOnlyFormat: j['audio_only_format'] == 'wav'
           ? AudioOnlyFormat.wav
@@ -216,8 +241,8 @@ class RecordingConfig {
           (j['keyframe_interval_sec'] as num?)?.toInt() ?? 2,
       encoderPreset: switch (j['encoder_preset']) {
         'speed' => EncoderPreset.speed,
-        'balanced' => EncoderPreset.balanced,
-        _ => EncoderPreset.quality,
+        'quality' => EncoderPreset.quality,
+        _ => EncoderPreset.balanced,
       },
       closeToTray: j['close_to_tray'] as bool? ?? true,
       previewQuality: switch (j['preview_quality']) {
@@ -226,6 +251,10 @@ class RecordingConfig {
         _ => PreviewQuality.sharp,
       },
       countdownSec: (j['countdown_sec'] as num?)?.toInt() ?? 0,
+      hotkeyRecordVk: (j['hotkey_record_vk'] as num?)?.toInt() ?? 0x78,
+      hotkeyPauseVk: (j['hotkey_pause_vk'] as num?)?.toInt() ?? 0x79,
+      hotkeyShotVk: (j['hotkey_shot_vk'] as num?)?.toInt() ?? 0x7A,
+      separateAudioTracks: j['separate_audio_tracks'] as bool? ?? false,
     );
   }
 
@@ -238,7 +267,7 @@ class RecordingConfig {
         'target_id': targetId,
         'fps': fps,
         'bitrate_kbps': bitrateKbps,
-        'codec': codec == VideoCodec.hevc ? 'hevc' : 'h264',
+        'codec': codec.name,
         'resolution': switch (resolution) {
           ResolutionPreset.native => 'native',
           ResolutionPreset.p1440 => 'p1440',
@@ -254,6 +283,7 @@ class RecordingConfig {
         'mic_device_id': micDeviceId,
         'system_volume': systemVolume,
         'mic_volume': micVolume,
+        'mic_noise_suppression': micNoiseSuppression,
         'audio_bitrate_kbps': audioBitrateKbps,
         'audio_only_format':
             audioOnlyFormat == AudioOnlyFormat.wav ? 'wav' : 'm4a',
@@ -285,6 +315,10 @@ class RecordingConfig {
           PreviewQuality.exact => 'exact',
         },
         'countdown_sec': countdownSec,
+        'hotkey_record_vk': hotkeyRecordVk,
+        'hotkey_pause_vk': hotkeyPauseVk,
+        'hotkey_shot_vk': hotkeyShotVk,
+        'separate_audio_tracks': separateAudioTracks,
       };
 }
 
@@ -572,7 +606,9 @@ class RecXController extends ChangeNotifier {
       final cfgMap =
           jsonDecode(_bindings.getConfigJson()) as Map<String, dynamic>;
       config = RecordingConfig.fromJson(cfgMap);
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('RecXController._loadInitial error: $e');
+    }
     refreshSources(notify: false);
     refreshRecordings(notify: false);
 
@@ -593,10 +629,11 @@ class RecXController extends ChangeNotifier {
   }
 
   int _slowTickDiv = 0;
+  DateTime? _miniModeHoldUntil;
 
   void _pollTick() {
-    if (!telemetry.isActive && _activeTabIndex != 0) {
-      _slowTickDiv = (_slowTickDiv + 1) % 4;
+    if (!telemetry.isActive) {
+      _slowTickDiv = (_slowTickDiv + 1) % 2;
       if (_slowTickDiv != 0) return;
     }
 
@@ -608,10 +645,13 @@ class RecXController extends ChangeNotifier {
       }
     }
 
-    final nativeMini = _bindings.getMiniMode();
-    if (nativeMini != miniMode) {
-      miniMode = nativeMini;
-      notifyListeners();
+    final hold = _miniModeHoldUntil;
+    if (hold == null || DateTime.now().isAfter(hold)) {
+      final nativeMini = _bindings.getMiniMode();
+      if (nativeMini != miniMode) {
+        miniMode = nativeMini;
+        notifyListeners();
+      }
     }
 
     try {
@@ -638,7 +678,7 @@ class RecXController extends ChangeNotifier {
         notifyListeners();
       }
 
-      if (next.lastError.isNotEmpty && prev.state != RecorderState.error) {
+      if (next.lastError.isNotEmpty && next.lastError != prev.lastError) {
         _pendingSavedPath = '';
         _emitToast(next.lastError);
       }
@@ -694,7 +734,9 @@ class RecXController extends ChangeNotifier {
         );
       }
       if (notify) notifyListeners();
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('RecXController.refreshSources error: $e');
+    }
   }
 
   void refreshRecordings({bool notify = true}) {
@@ -704,20 +746,33 @@ class RecXController extends ChangeNotifier {
           .map((e) => RecordingEntry.fromJson(e as Map<String, dynamic>))
           .toList();
       if (notify) notifyListeners();
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('RecXController.refreshRecordings error: $e');
+    }
   }
 
   void updateConfig(RecordingConfig next, {bool notify = true}) {
-    config = next;
-    _bindings.setConfigJson(jsonEncode(next.toJson()));
-    if (notify) notifyListeners();
+    if (_bindings.setConfigJson(jsonEncode(next.toJson()))) {
+      config = next;
+      if (notify) notifyListeners();
+    } else {
+      _emitToast('Не удалось сохранить настройки');
+    }
   }
 
   void setMode(CaptureMode mode) {
     int targetId = config.targetId;
     if (mode == CaptureMode.display) {
-      targetId =
-          sources.monitors.isNotEmpty ? sources.monitors.first.id : 0;
+      if (sources.monitors.isNotEmpty) {
+        targetId = sources.monitors
+            .firstWhere(
+              (m) => m.isPrimary,
+              orElse: () => sources.monitors.first,
+            )
+            .id;
+      } else {
+        targetId = 0;
+      }
     } else if (mode == CaptureMode.window) {
       refreshSources(notify: false);
       targetId = sources.windows.isNotEmpty ? sources.windows.first.id : 0;
@@ -778,8 +833,8 @@ class RecXController extends ChangeNotifier {
       final resp =
           jsonDecode(_bindings.startRecordingJson()) as Map<String, dynamic>;
       if (resp['ok'] == true) {
-        if (config.minimizeOnRecord && !miniMode) {
-          windowMinimize();
+        if (config.mode != CaptureMode.audioOnly && !miniMode) {
+          toggleMiniMode();
         }
       } else {
         _emitToast(resp['error'] as String? ?? 'Не удалось начать запись');
@@ -788,12 +843,14 @@ class RecXController extends ChangeNotifier {
       _emitToast('Ошибка запуска: $e');
     }
     notifyListeners();
+    _pollTick();
   }
 
   void togglePause() {
     if (!telemetry.isActive) return;
     _bindings.pauseRecording(!telemetry.isPaused);
     notifyListeners();
+    _pollTick();
   }
 
   void stopRecording() {
@@ -824,6 +881,7 @@ class RecXController extends ChangeNotifier {
       previewHeight: cur.previewHeight,
     );
     notifyListeners();
+    _pollTick();
   }
 
   void takeScreenshot() {
@@ -838,7 +896,10 @@ class RecXController extends ChangeNotifier {
       } else {
         _emitToast(resp['error'] as String? ?? 'Ошибка скриншота');
       }
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('RecXController.takeScreenshot error: $e');
+      _emitToast('Ошибка скриншота');
+    }
   }
 
   void pickOutputFolder() {
@@ -849,15 +910,31 @@ class RecXController extends ChangeNotifier {
     }
   }
 
-  void openOutputFolder() => _bindings.openPath(config.outputDir);
-  void openFile(String path) => _bindings.openPath(path);
-  void revealInExplorer(String path) => _bindings.revealInExplorer(path);
+  void openOutputFolder() {
+    if (!_bindings.openPath(config.outputDir)) {
+      _emitToast('Не удалось открыть папку');
+    }
+  }
+
+  void openFile(String path) {
+    if (!_bindings.openPath(path)) {
+      _emitToast('Не удалось открыть файл');
+    }
+  }
+
+  void revealInExplorer(String path) {
+    if (!_bindings.revealInExplorer(path)) {
+      _emitToast('Не удалось показать файл в проводнике');
+    }
+  }
 
   void deleteRecording(RecordingEntry entry) {
     if (_bindings.deleteRecording(entry.path)) {
       refreshRecordings(notify: false);
       _emitToast('Удалено: ${entry.filename}');
       notifyListeners();
+    } else {
+      _emitToast('Не удалось удалить: ${entry.filename}');
     }
   }
 
@@ -867,6 +944,7 @@ class RecXController extends ChangeNotifier {
   void windowStartDrag() => _bindings.windowAction(4);
   void toggleMiniMode() {
     miniMode = !miniMode;
+    _miniModeHoldUntil = DateTime.now().add(const Duration(milliseconds: 350));
     _bindings.windowAction(miniMode ? 5 : 6);
     notifyListeners();
   }
@@ -883,7 +961,6 @@ class RecXController extends ChangeNotifier {
     _countdownTimer?.cancel();
     _pollTimer?.cancel();
     telemetryNotifier.dispose();
-    _bindings.shutdown();
     super.dispose();
   }
 }

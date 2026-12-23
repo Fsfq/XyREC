@@ -68,7 +68,27 @@ pub struct AudioEngine {
     stop_flag: Arc<AtomicBool>,
     system: Arc<SharedAudioTrack>,
     mic: Arc<SharedAudioTrack>,
+    mic_ns: Arc<AtomicBool>,
+    ns_state: std::sync::Mutex<MicNsState>,
     threads: Vec<JoinHandle<()>>,
+}
+
+struct MicNsState {
+    hp_prev_in: f32,
+    hp_prev_out: f32,
+    noise_floor: f32,
+    gain: f32,
+}
+
+impl Default for MicNsState {
+    fn default() -> Self {
+        Self {
+            hp_prev_in: 0.0,
+            hp_prev_out: 0.0,
+            noise_floor: 0.004,
+            gain: 1.0,
+        }
+    }
 }
 
 impl AudioEngine {
@@ -105,6 +125,8 @@ impl AudioEngine {
             stop_flag,
             system,
             mic,
+            mic_ns: Arc::new(AtomicBool::new(true)),
+            ns_state: std::sync::Mutex::new(MicNsState::default()),
             threads,
         }
     }
@@ -116,6 +138,10 @@ impl AudioEngine {
             self.system.clear_ring();
             self.mic.clear_ring();
         }
+    }
+
+    pub fn set_mic_noise_suppression(&self, enabled: bool) {
+        self.mic_ns.store(enabled, Ordering::Relaxed);
     }
 
     pub fn set_volumes(&self, system_vol: f32, mic_vol: f32) {
@@ -170,6 +196,13 @@ impl AudioEngine {
             return;
         }
 
+        let ns_enabled = has_mic && self.mic_ns.load(Ordering::Relaxed);
+        let mut ns = if ns_enabled {
+            self.ns_state.lock().ok()
+        } else {
+            None
+        };
+
         for i in 0..CHUNK_SAMPLES_20MS {
             let s = if has_sys {
                 (sys_buf[i] as f32 / 32768.0) * sys_vol
@@ -177,7 +210,23 @@ impl AudioEngine {
                 0.0
             };
             let m = if has_mic {
-                (mic_buf[i] as f32 / 32768.0) * mic_vol
+                let raw = (mic_buf[i] as f32 / 32768.0) * mic_vol;
+                if let Some(ref mut st) = ns {
+                    let hp = 0.989 * (st.hp_prev_out + raw - st.hp_prev_in);
+                    st.hp_prev_in = raw;
+                    st.hp_prev_out = hp;
+                    let abs_hp = hp.abs();
+                    if abs_hp < st.noise_floor * 2.5 {
+                        st.noise_floor = st.noise_floor * 0.999 + abs_hp * 0.001;
+                    }
+                    let thresh = (st.noise_floor * 2.2).clamp(0.004, 0.04);
+                    let target_gain = if abs_hp > thresh { 1.0 } else { (abs_hp / thresh).powi(2) * 0.15 };
+                    let coef = if target_gain > st.gain { 0.15 } else { 0.004 };
+                    st.gain += (target_gain - st.gain) * coef;
+                    hp * st.gain
+                } else {
+                    raw
+                }
             } else {
                 0.0
             };
@@ -196,18 +245,6 @@ impl AudioEngine {
         self.stop_flag.store(true, Ordering::Release);
         for handle in self.threads.drain(..) {
             let _ = handle.join();
-        }
-    }
-
-    pub fn stop_detached(mut self) {
-        self.stop_flag.store(true, Ordering::Release);
-        let handles: Vec<JoinHandle<()>> = self.threads.drain(..).collect();
-        if !handles.is_empty() {
-            thread::spawn(move || {
-                for handle in handles {
-                    let _ = handle.join();
-                }
-            });
         }
     }
 }

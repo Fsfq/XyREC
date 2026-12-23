@@ -12,7 +12,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255,
-    MFNominalRange_16_235, MFStartup, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
+    MFNominalRange_16_235, MFStartup, MFVideoFormat_H264,
     MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
     MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonQuality,
@@ -25,6 +25,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SINK_WRITER_D3D_MANAGER, MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE,
+    MFTranscodeContainerType_FMPEG4,
+    MF_LOW_LATENCY, MFVideoFormat_AV1,
     MF_VERSION,
 };
 use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
@@ -125,7 +127,11 @@ impl Mp4Encoder {
 
         let mut attempts: Vec<(VideoCodec, bool, VideoInputPath, &str)> = Vec::new();
         if prefer_hardware {
-            if codec == VideoCodec::Hevc {
+            if codec == VideoCodec::Av1 {
+                attempts.push((VideoCodec::Av1, true, VideoInputPath::GpuNv12, "AV1 GPU HW"));
+                attempts.push((VideoCodec::Av1, true, VideoInputPath::CpuRgb32, "AV1 HW Hybrid"));
+                attempts.push((VideoCodec::Hevc, true, VideoInputPath::GpuNv12, "HEVC GPU HW"));
+            } else if codec == VideoCodec::Hevc {
                 attempts.push((VideoCodec::Hevc, true, VideoInputPath::GpuNv12, "HEVC GPU HW"));
                 attempts.push((VideoCodec::Hevc, true, VideoInputPath::CpuRgb32, "HEVC HW Hybrid"));
             }
@@ -191,9 +197,10 @@ impl Mp4Encoder {
             MFCreateAttributes(&mut attrs, 6)?;
             let attrs = attrs.ok_or_else(windows::core::Error::from_thread)?;
 
-            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_FMPEG4)?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, if use_hw { 1 } else { 0 })?;
             attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
 
             let mut dxgi_manager_keep: Option<IMFDXGIDeviceManager> = None;
             if input_path == VideoInputPath::GpuNv12 {
@@ -219,6 +226,7 @@ impl Mp4Encoder {
             let subtype = match codec {
                 VideoCodec::H264 => MFVideoFormat_H264,
                 VideoCodec::Hevc => MFVideoFormat_HEVC,
+                VideoCodec::Av1 => MFVideoFormat_AV1,
             };
             out_video.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
             out_video.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.clamp(1000, 120_000) * 1000)?;
@@ -275,19 +283,18 @@ impl Mp4Encoder {
                 let v_rc = variant_u32(rc_val);
                 let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
 
+                let max_bps = bitrate_kbps.clamp(1000, 120_000).saturating_mul(1250);
+                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bps));
+
                 if rate_control == RateControlMode::Quality {
-                    let v_q = variant_u32(quality.clamp(50, 100));
+                    let v_q = variant_u32(quality.clamp(45, 85));
                     let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &v_q);
-                } else if rate_control == RateControlMode::Vbr {
-                    let max_bps = bitrate_kbps.clamp(1000, 120_000).saturating_mul(1500);
-                    let v_max = variant_u32(max_bps);
-                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 }
 
                 let qvs = match encoder_preset {
                     EncoderPreset::Speed => 35u32,
-                    EncoderPreset::Balanced => 70u32,
-                    EncoderPreset::Quality => 95u32,
+                    EncoderPreset::Balanced => 55u32,
+                    EncoderPreset::Quality => 75u32,
                 };
                 let v_qvs = variant_u32(qvs);
                 let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
@@ -333,8 +340,9 @@ impl Mp4Encoder {
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 3)?;
             let attrs = attrs.ok_or_else(windows::core::Error::from_thread)?;
-            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_FMPEG4)?;
             attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
 
             let url = HSTRING::from(output_path.as_os_str());
             let writer = MFCreateSinkWriterFromURL(&url, None, &attrs)?;

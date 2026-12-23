@@ -1,0 +1,792 @@
+import { ComboBox, ListView, ScrollView, Slider, CheckBox } from "std-widgets.slint";
+
+export struct RecordingItem {
+    path: string,
+    filename: string,
+    meta: string,
+}
+
+component SegButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 10px;
+    background: !enabled ? #121212 : (selected ? #FFFFFF : (ta.has-hover ? #1E1E1E : #141414));
+    border-width: selected ? 0px : 1px;
+    border-color: #2C2C2C;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : not-allowed;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.text;
+        color: !root.enabled ? #666666 : (root.selected ? #000000 : #FFFFFF);
+        font-size: 13px;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <bool> expanded: false;
+    callback clicked();
+
+    height: 44px;
+    border-radius: 14px;
+    background: selected ? #FFFFFF : (ta.has-hover ? #1A1A1A : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 12px;
+        alignment: root.expanded ? start : center;
+
+        Text {
+            text: root.icon;
+            color: root.selected ? #000000 : #FFFFFF;
+            font-size: 15px;
+            vertical-alignment: center;
+        }
+        if root.expanded : Text {
+            text: root.label;
+            color: root.selected ? #000000 : #FFFFFF;
+            font-size: 14px;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component WinBtn inherits Rectangle {
+    in property <string> symbol;
+    in property <bool> is-close: false;
+    callback clicked();
+
+    width: 34px;
+    height: 28px;
+    border-radius: 8px;
+    background: ta.has-hover ? (is-close ? #FF2D2D : #242424) : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.symbol;
+        color: ta.has-hover && root.is-close ? #FFFFFF : #B0B0B0;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "XyREC";
+    preferred-width: 1180px;
+    preferred-height: 740px;
+    min-width: 960px;
+    min-height: 620px;
+    background: #000000;
+    no-frame: true;
+
+    // Navigation & UI state
+    in-out property <int> active-tab: 0; // 0=Studio, 1=Library, 2=Settings
+    in-out property <bool> rail-expanded: false;
+    in-out property <bool> show-inspector: true;
+    in-out property <bool> preview-enabled: true;
+
+    // Telemetry
+    in-out property <string> title-telemetry: "0.0% CPU   0 МБ   0.0 ГБ свободно";
+    in-out property <string> transport-status: "60 FPS   H264   10 Мбит/с";
+    in-out property <bool> is-active: false;
+    in-out property <bool> is-paused: false;
+    in-out property <float> system-peak: 0.0;
+    in-out property <float> mic-peak: 0.0;
+    in-out property <image> preview-image;
+    in-out property <bool> has-preview: false;
+
+    // Config
+    in-out property <string> capture-mode: "display";
+    in-out property <string> preview-quality: "sharp";
+    in-out property <[string]> source-names: [];
+    in-out property <int> selected-source-idx: 0;
+    in-out property <int> fps: 60;
+    in-out property <int> resolution-idx: 0; // 0=native, 1=1440p, 2=1080p, 3=720p
+    in-out property <bool> sys-audio: true;
+    in-out property <float> sys-vol: 1.0;
+    in-out property <bool> mic-audio: false;
+    in-out property <float> mic-vol: 1.0;
+    in-out property <int> bitrate-mbps: 10;
+    in-out property <bool> hw-encoder: true;
+    in-out property <bool> capture-cursor: true;
+    in-out property <bool> borderless: true;
+    in-out property <bool> exclude-capture: true;
+    in-out property <string> output-dir: "Папка по умолчанию";
+
+    // Library
+    in-out property <int> library-filter: 0; // 0=All, 1=Video, 2=Audio, 3=Image
+    in-out property <[RecordingItem]> recordings: [];
+    in-out property <bool> show-delete-modal: false;
+    in-out property <string> delete-filename: "";
+    in-out property <string> toast-text: "";
+
+    // Callbacks
+    callback drag-window();
+    callback minimize-window();
+    callback maximize-window();
+    callback close-window();
+    callback mode-changed(string);
+    callback preview-quality-changed(string);
+    callback toggle-preview();
+    callback refresh-sources();
+    callback source-selected(int);
+    callback fps-changed(int);
+    callback resolution-changed(int);
+    callback audio-changed();
+    callback toggle-recording();
+    callback toggle-pause();
+    callback take-screenshot();
+    callback open-folder();
+    callback refresh-recordings();
+    callback filter-changed(int);
+    callback open-recording(string);
+    callback reveal-recording(string);
+    callback ask-delete-recording(string, string);
+    callback confirm-delete();
+    callback cancel-delete();
+    callback settings-changed();
+    callback pick-folder();
+
+    VerticalLayout {
+        // Titlebar
+        Rectangle {
+            height: 44px;
+            background: #0C0C0C;
+
+            TouchArea {
+                moved => { root.drag-window(); }
+                double-clicked => { root.maximize-window(); }
+            }
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 8px;
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 0px;
+                    Text {
+                        text: "Xy";
+                        color: #FF2D2D;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "REC";
+                        color: #FFFFFF;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { width: 8px; }
+                    Text {
+                        text: "0.1.4 Rust";
+                        color: #9E9E9E;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: root.title-telemetry;
+                        color: #9E9E9E;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { width: 12px; }
+                    WinBtn { symbol: "—"; clicked => { root.minimize-window(); } }
+                    WinBtn { symbol: "□"; clicked => { root.maximize-window(); } }
+                    WinBtn { symbol: "×"; is-close: true; clicked => { root.close-window(); } }
+                }
+            }
+        }
+
+        // Body
+        HorizontalLayout {
+            vertical-stretch: 1.0;
+
+            // Left Nav Rail
+            Rectangle {
+                width: root.rail-expanded ? 196px : 80px;
+                background: #0C0C0C;
+
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+
+                    NavItem {
+                        icon: "☰";
+                        label: "Меню";
+                        expanded: root.rail-expanded;
+                        clicked => { root.rail-expanded = !root.rail-expanded; }
+                    }
+
+                    Rectangle { height: 8px; }
+
+                    NavItem {
+                        icon: "⏺";
+                        label: "Студия";
+                        selected: root.active-tab == 0;
+                        expanded: root.rail-expanded;
+                        clicked => { root.active-tab = 0; }
+                    }
+                    NavItem {
+                        icon: "📁";
+                        label: "Библиотека";
+                        selected: root.active-tab == 1;
+                        expanded: root.rail-expanded;
+                        clicked => {
+                            root.active-tab = 1;
+                            root.refresh-recordings();
+                        }
+                    }
+                    NavItem {
+                        icon: "⚙";
+                        label: "Настройки";
+                        selected: root.active-tab == 2;
+                        expanded: root.rail-expanded;
+                        clicked => { root.active-tab = 2; }
+                    }
+                }
+            }
+
+            // Tab 0: Studio
+            if root.active-tab == 0 : HorizontalLayout {
+                horizontal-stretch: 1.0;
+
+                // Main Studio Area
+                VerticalLayout {
+                    horizontal-stretch: 1.0;
+                    padding: 16px;
+                    spacing: 12px;
+
+                    // Toolbar
+                    HorizontalLayout {
+                        height: 36px;
+                        spacing: 8px;
+
+                        SegButton {
+                            width: 84px;
+                            text: "Экран";
+                            selected: root.capture-mode == "display";
+                            enabled: !root.is-active;
+                            clicked => { root.mode-changed("display"); }
+                        }
+                        SegButton {
+                            width: 84px;
+                            text: "Окно";
+                            selected: root.capture-mode == "window";
+                            enabled: !root.is-active;
+                            clicked => { root.mode-changed("window"); }
+                        }
+                        SegButton {
+                            width: 84px;
+                            text: "Аудио";
+                            selected: root.capture-mode == "audio_only";
+                            enabled: !root.is-active;
+                            clicked => { root.mode-changed("audio_only"); }
+                        }
+
+                        SegButton {
+                            width: 36px;
+                            text: "↻";
+                            clicked => { root.refresh-sources(); }
+                        }
+
+                        if root.capture-mode != "audio_only" : SegButton {
+                            width: 36px;
+                            text: root.preview-enabled ? "👁" : "🚫";
+                            selected: !root.preview-enabled;
+                            clicked => { root.toggle-preview(); }
+                        }
+
+                        if root.capture-mode != "audio_only" && root.preview-enabled : HorizontalLayout {
+                            spacing: 4px;
+                            SegButton {
+                                width: 72px;
+                                text: "Сжатое";
+                                selected: root.preview-quality == "compressed";
+                                clicked => { root.preview-quality-changed("compressed"); }
+                            }
+                            SegButton {
+                                width: 72px;
+                                text: "Чёткое";
+                                selected: root.preview-quality == "sharp";
+                                clicked => { root.preview-quality-changed("sharp"); }
+                            }
+                            SegButton {
+                                width: 68px;
+                                text: "Точно";
+                                selected: root.preview-quality == "exact";
+                                clicked => { root.preview-quality-changed("exact"); }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1.0; }
+
+                        SegButton {
+                            width: 40px;
+                            text: root.show-inspector ? "⇥" : "⇤";
+                            clicked => { root.show-inspector = !root.show-inspector; }
+                        }
+                    }
+
+                    // Preview Stage
+                    Rectangle {
+                        vertical-stretch: 1.0;
+                        background: #0E0E0E;
+                        border-radius: 16px;
+                        border-width: 1px;
+                        border-color: #242424;
+                        clip: true;
+
+                        if root.capture-mode == "audio_only" : VerticalLayout {
+                            alignment: center;
+                            spacing: 8px;
+                            Text {
+                                text: "Режим только аудио";
+                                color: #FFFFFF;
+                                font-size: 18px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                            }
+                            Text {
+                                text: "Захват экрана отключён";
+                                color: #9E9E9E;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        if root.capture-mode != "audio_only" && !root.preview-enabled : Text {
+                            text: "Превью отключено";
+                            color: #9E9E9E;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.capture-mode != "audio_only" && root.preview-enabled && !root.has-preview : Text {
+                            text: "Ожидание кадра...";
+                            color: #9E9E9E;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        if root.capture-mode != "audio_only" && root.preview-enabled && root.has-preview : Image {
+                            width: 100%;
+                            height: 100%;
+                            source: root.preview-image;
+                            image-fit: contain;
+                        }
+                    }
+
+                    // Transport Bar
+                    HorizontalLayout {
+                        height: 46px;
+                        spacing: 8px;
+                        alignment: space-between;
+
+                        Text {
+                            text: root.transport-status;
+                            color: #9E9E9E;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            SegButton {
+                                width: 140px;
+                                height: 42px;
+                                text: "Скриншот (F11)";
+                                clicked => { root.take-screenshot(); }
+                            }
+
+                            if root.is-active : SegButton {
+                                width: 140px;
+                                height: 42px;
+                                text: root.is-paused ? "Продолжить (F10)" : "Пауза (F10)";
+                                clicked => { root.toggle-pause(); }
+                            }
+
+                            Rectangle {
+                                width: 172px;
+                                height: 44px;
+                                border-radius: 22px;
+                                background: root.is-active ? #FF2D2D : (rec-ta.has-hover ? #E5E5E5 : #FFFFFF);
+
+                                rec-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.toggle-recording(); }
+                                }
+
+                                Text {
+                                    text: root.is-active ? "⏹  Стоп (F9)" : "⏺  Запись (F9)";
+                                    color: root.is-active ? #FFFFFF : #000000;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Right Inspector
+                if root.show-inspector : Rectangle {
+                    width: 304px;
+                    background: #0C0C0C;
+
+                    ScrollView {
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+                            alignment: start;
+
+                            Text {
+                                text: "Параметры";
+                                color: #FFFFFF;
+                                font-size: 16px;
+                                font-weight: 600;
+                            }
+
+                            if root.capture-mode != "audio_only" : VerticalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: root.capture-mode == "display" ? "Монитор" : "Окно";
+                                    color: #9E9E9E;
+                                    font-size: 12px;
+                                }
+                                ComboBox {
+                                    enabled: !root.is-active;
+                                    model: root.source-names;
+                                    current-index <=> root.selected-source-idx;
+                                    selected(val) => { root.source-selected(root.selected-source-idx); }
+                                }
+
+                                Rectangle { height: 4px; }
+                                Text {
+                                    text: "Частота кадров: " + root.fps + " FPS";
+                                    color: #9E9E9E;
+                                    font-size: 12px;
+                                }
+                                Slider {
+                                    enabled: !root.is-active;
+                                    minimum: 15;
+                                    maximum: 240;
+                                    value: root.fps;
+                                    changed(v) => {
+                                        root.fps = Math.round(v);
+                                        root.fps-changed(root.fps);
+                                    }
+                                }
+
+                                Text {
+                                    text: "Разрешение";
+                                    color: #9E9E9E;
+                                    font-size: 12px;
+                                }
+                                ComboBox {
+                                    enabled: !root.is-active;
+                                    model: ["Натив (исходное)", "1440p (QHD)", "1080p (Full HD)", "720p (HD)"];
+                                    current-index <=> root.resolution-idx;
+                                    selected(val) => { root.resolution-changed(root.resolution-idx); }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: #222222; }
+
+                            Text {
+                                text: "Звук";
+                                color: #9E9E9E;
+                                font-size: 12px;
+                            }
+
+                            CheckBox {
+                                text: "Системный звук";
+                                checked <=> root.sys-audio;
+                                toggled => { root.audio-changed(); }
+                            }
+                            if root.sys-audio : Slider {
+                                minimum: 0.0;
+                                maximum: 2.0;
+                                value <=> root.sys-vol;
+                                changed(v) => { root.audio-changed(); }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #1E1E1E;
+                                Rectangle {
+                                    x: 0px;
+                                    width: parent.width * Math.clamp(root.system-peak, 0.0, 1.0);
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: #FFFFFF;
+                                }
+                            }
+
+                            CheckBox {
+                                text: "Микрофон";
+                                checked <=> root.mic-audio;
+                                toggled => { root.audio-changed(); }
+                            }
+                            if root.mic-audio : Slider {
+                                minimum: 0.0;
+                                maximum: 2.0;
+                                value <=> root.mic-vol;
+                                changed(v) => { root.audio-changed(); }
+                            }
+                            Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: #1E1E1E;
+                                Rectangle {
+                                    x: 0px;
+                                    width: parent.width * Math.clamp(root.mic-peak, 0.0, 1.0);
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: #FFFFFF;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tab 1: Library
+            if root.active-tab == 1 : VerticalLayout {
+                horizontal-stretch: 1.0;
+                padding: 24px;
+                spacing: 16px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: "Библиотека записей";
+                            color: #FFFFFF;
+                            font-size: 22px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: root.output-dir;
+                            color: #9E9E9E;
+                            font-size: 12px;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SegButton { width: 100px; text: "Папка"; clicked => { root.open-folder(); } }
+                        SegButton { width: 100px; text: "Обновить"; clicked => { root.refresh-recordings(); } }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    SegButton { width: 80px; text: "Все"; selected: root.library-filter == 0; clicked => { root.filter-changed(0); } }
+                    SegButton { width: 80px; text: "Видео"; selected: root.library-filter == 1; clicked => { root.filter-changed(1); } }
+                    SegButton { width: 80px; text: "Аудио"; selected: root.library-filter == 2; clicked => { root.filter-changed(2); } }
+                    SegButton { width: 100px; text: "Скриншоты"; selected: root.library-filter == 3; clicked => { root.filter-changed(3); } }
+                }
+
+                ListView {
+                    vertical-stretch: 1.0;
+                    for item in root.recordings : Rectangle {
+                        height: 68px;
+                        Rectangle {
+                            y: 4px;
+                            height: 60px;
+                            background: #101010;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: #262626;
+
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 12px;
+                                alignment: space-between;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: 2px;
+                                    Text { text: item.filename; color: #FFFFFF; font-size: 14px; font-weight: 500; }
+                                    Text { text: item.meta; color: #9E9E9E; font-size: 12px; }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: center;
+                                    SegButton { width: 92px; text: "Открыть"; clicked => { root.open-recording(item.path); } }
+                                    SegButton { width: 84px; text: "В папке"; clicked => { root.reveal-recording(item.path); } }
+                                    SegButton { width: 40px; text: "🗑"; clicked => { root.ask-delete-recording(item.path, item.filename); } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tab 2: Settings
+            if root.active-tab == 2 : ScrollView {
+                horizontal-stretch: 1.0;
+                VerticalLayout {
+                    padding: 24px;
+                    spacing: 16px;
+                    alignment: start;
+
+                    Text {
+                        text: "Настройки";
+                        color: #FFFFFF;
+                        font-size: 22px;
+                        font-weight: 600;
+                    }
+
+                    Rectangle {
+                        background: #101010;
+                        border-radius: 16px;
+                        border-width: 1px;
+                        border-color: #262626;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            Text { text: "Кодирование и захват"; color: #FFFFFF; font-size: 15px; font-weight: 600; }
+                            Text { text: "Битрейт: " + root.bitrate-mbps + " Мбит/с"; color: #9E9E9E; font-size: 12px; }
+                            Slider {
+                                minimum: 2;
+                                maximum: 100;
+                                value: root.bitrate-mbps;
+                                changed(v) => {
+                                    root.bitrate-mbps = Math.round(v);
+                                    root.settings-changed();
+                                }
+                            }
+                            CheckBox { text: "Аппаратный энкодер GPU"; checked <=> root.hw-encoder; toggled => { root.settings-changed(); } }
+                            CheckBox { text: "Захватывать курсор"; checked <=> root.capture-cursor; toggled => { root.settings-changed(); } }
+                            CheckBox { text: "Захват без жёлтой рамки"; checked <=> root.borderless; toggled => { root.settings-changed(); } }
+                            CheckBox { text: "Скрывать окно XyREC от захвата"; checked <=> root.exclude-capture; toggled => { root.settings-changed(); } }
+                        }
+                    }
+
+                    Rectangle {
+                        background: #101010;
+                        border-radius: 16px;
+                        border-width: 1px;
+                        border-color: #262626;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 12px;
+
+                            Text { text: "Папка и горячие клавиши"; color: #FFFFFF; font-size: 15px; font-weight: 600; }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text { text: root.output-dir; color: #FFFFFF; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1.0; }
+                                SegButton { width: 120px; text: "Выбрать..."; clicked => { root.pick-folder(); } }
+                            }
+                            Text {
+                                text: "F9 — Старт/Стоп   F10 — Пауза   F11 — Скриншот";
+                                color: #9E9E9E;
+                                font-size: 12px;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Delete Confirmation Modal
+    if root.show-delete-modal : Rectangle {
+        background: #000000AA;
+        TouchArea {}
+        Rectangle {
+            width: 380px;
+            height: 160px;
+            background: #161616;
+            border-radius: 16px;
+            border-width: 1px;
+            border-color: #333333;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                Text { text: "Удалить запись?"; color: #FFFFFF; font-size: 16px; font-weight: 600; }
+                Text { text: "Файл «" + root.delete-filename + "» будет удалён."; color: #9E9E9E; font-size: 13px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    SegButton { width: 100px; text: "Отмена"; clicked => { root.cancel-delete(); } }
+                    Rectangle {
+                        width: 100px;
+                        height: 36px;
+                        border-radius: 10px;
+                        background: #FF2D2D;
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.confirm-delete(); }
+                        }
+                        Text { text: "Удалить"; color: #FFFFFF; font-size: 13px; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Toast
+    if root.toast-text != "" : Rectangle {
+        y: parent.height - 56px;
+        x: (parent.width - self.width) / 2;
+        width: toast-lbl.preferred-width + 32px;
+        height: 36px;
+        background: #222222;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: #3A3A3A;
+
+        toast-lbl := Text {
+            text: root.toast-text;
+            color: #FFFFFF;
+            font-size: 13px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}

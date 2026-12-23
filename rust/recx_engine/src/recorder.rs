@@ -289,6 +289,69 @@ struct PreviewWorker {
     gpu_index: i32,
 }
 
+pub struct ScreenshotPlan {
+    out: PathBuf,
+    rec_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    preview_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    mode: CaptureMode,
+    target_id: i64,
+    capture_cursor: bool,
+    borderless: bool,
+}
+
+impl ScreenshotPlan {
+    pub fn execute(self) -> Result<String, String> {
+        let out_str = self.out.to_string_lossy().to_string();
+        if let Some(rx) = self.rec_rx {
+            if let Ok(res) = rx.recv_timeout(Duration::from_millis(1500)) {
+                return res.map(|_| out_str);
+            }
+        }
+        if let Some(rx) = self.preview_rx {
+            if let Ok(res) = rx.recv_timeout(Duration::from_millis(1500)) {
+                return res.map(|_| out_str);
+            }
+        }
+
+        let out_clone = self.out;
+        let mode = self.mode;
+        let target_id = self.target_id;
+        let cursor = self.capture_cursor;
+        let borderless = self.borderless;
+
+        let res = thread::spawn(move || -> Result<(), String> {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            }
+            let r = (|| -> Result<(), String> {
+                let d3d = D3dContext::new().map_err(|e| e.to_string())?;
+                let cap = WgcCapture::start(&d3d, mode, target_id, cursor, borderless)
+                    .map_err(|e| e.to_string())?;
+                let deadline = Instant::now() + Duration::from_millis(1200);
+                while cap.sequence() == 0 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let Some((tex, _, _)) = cap.latest_texture() else {
+                    return Err("Не удалось получить кадр для скриншота".to_string());
+                };
+                save_bgra_texture_to_png(&d3d, &tex, &out_clone).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            unsafe {
+                RoUninitialize();
+                CoUninitialize();
+            }
+            r
+        })
+        .join()
+        .map_err(|_| "Ошибка потока скриншота".to_string())?;
+
+        res?;
+        Ok(out_str)
+    }
+}
+
 pub struct RecXController {
     config: RecordingConfig,
     metrics: Arc<SharedMetrics>,
@@ -304,13 +367,21 @@ pub struct RecXController {
     hotkeys: HotkeyListener,
     cpu_meter: CpuMeter,
     last_cpu_pct: f32,
+    last_disk_check: Instant,
+    cached_disk_free_gb: f32,
+    last_size_check: Instant,
+    cached_file_size: u64,
 }
 
 impl RecXController {
     pub fn new(preview_store: Arc<Mutex<PreviewFrameStore>>) -> Self {
         let config = load_config();
         let metrics = Arc::new(SharedMetrics::new());
-        let hotkeys = HotkeyListener::start();
+        let hotkeys = HotkeyListener::start_with(
+            config.hotkey_record_vk,
+            config.hotkey_pause_vk,
+            config.hotkey_shot_vk,
+        );
         let mut ctrl = Self {
             config,
             metrics,
@@ -326,6 +397,10 @@ impl RecXController {
             hotkeys,
             cpu_meter: CpuMeter::new(),
             last_cpu_pct: 0.0,
+            last_disk_check: Instant::now() - Duration::from_secs(10),
+            cached_disk_free_gb: 0.0,
+            last_size_check: Instant::now() - Duration::from_secs(10),
+            cached_file_size: 0,
         };
         ctrl.sync_idle_audio();
         ctrl.sync_preview_worker();
@@ -361,18 +436,26 @@ impl RecXController {
         if new_cfg.output_dir.trim().is_empty() {
             new_cfg.output_dir = self.config.output_dir.clone();
         }
-        new_cfg.fps = match new_cfg.fps {
-            0..=37 => 30,
-            38..=90 => 60,
-            _ => 120,
-        };
+        new_cfg.fps = new_cfg.fps.clamp(15, 240);
         new_cfg.bitrate_kbps = new_cfg.bitrate_kbps.clamp(2_000, 100_000);
         new_cfg.system_volume = new_cfg.system_volume.clamp(0.0, 2.0);
         new_cfg.mic_volume = new_cfg.mic_volume.clamp(0.0, 2.0);
 
-        save_config(&new_cfg);
+        let cfg_to_save = new_cfg.clone();
+        thread::spawn(move || save_config(&cfg_to_save));
         apply_exclude_from_capture(self.host_hwnd(), new_cfg.exclude_from_capture);
+        let hk_changed = new_cfg.hotkey_record_vk != self.config.hotkey_record_vk
+            || new_cfg.hotkey_pause_vk != self.config.hotkey_pause_vk
+            || new_cfg.hotkey_shot_vk != self.config.hotkey_shot_vk;
         self.config = new_cfg;
+        if hk_changed {
+            self.hotkeys.stop();
+            self.hotkeys = HotkeyListener::start_with(
+                self.config.hotkey_record_vk,
+                self.config.hotkey_pause_vk,
+                self.config.hotkey_shot_vk,
+            );
+        }
 
         if let Some(ref rec) = self.active_recording {
             if let Ok(mut vols) = rec.audio_volumes.lock() {
@@ -411,22 +494,25 @@ impl RecXController {
         if self.idle_audio.is_some() && self.idle_audio_sig == sig {
             if let Some(ref eng) = self.idle_audio {
                 eng.set_volumes(self.config.system_volume, self.config.mic_volume);
+                eng.set_mic_noise_suppression(self.config.mic_noise_suppression);
             }
             return;
         }
-        if let Some(mut old) = self.idle_audio.take() {
-            old.stop();
+        if let Some(old) = self.idle_audio.take() {
+            thread::spawn(move || drop(old));
         }
         self.idle_audio_sig = sig;
         if self.config.record_system_audio || self.config.record_mic {
-            self.idle_audio = Some(AudioEngine::start(
+            let eng = AudioEngine::start(
                 self.config.record_system_audio,
                 self.config.record_mic,
                 self.config.system_audio_device_id.clone(),
                 self.config.mic_device_id.clone(),
                 self.config.system_volume,
                 self.config.mic_volume,
-            ));
+            );
+            eng.set_mic_noise_suppression(self.config.mic_noise_suppression);
+            self.idle_audio = Some(eng);
         }
     }
 
@@ -642,69 +728,48 @@ impl RecXController {
             .unwrap_or_default()
     }
 
-    pub fn take_screenshot(&mut self) -> Result<String, String> {
+    pub fn prepare_screenshot(&mut self) -> ScreenshotPlan {
         let out = generate_output_path(&self.config.output_dir, "XyREC_Shot", "png");
-        let out_str = out.to_string_lossy().to_string();
-
-        if let Some(ref rec) = self.active_recording {
+        let rec_rx = if let Some(ref rec) = self.active_recording {
             let (tx, rx) = mpsc::sync_channel(1);
             if let Ok(mut slot) = rec.screenshot_req.lock() {
                 *slot = Some((out.clone(), tx));
+                Some(rx)
+            } else {
+                None
             }
-            if let Ok(res) = rx.recv_timeout(Duration::from_millis(1500)) {
-                return res.map(|_| out_str);
+        } else {
+            None
+        };
+        let preview_rx = if rec_rx.is_none() {
+            if let Some(ref pw) = self.preview_worker {
+                let (tx, rx) = mpsc::sync_channel(1);
+                if let Ok(mut slot) = pw.screenshot_req.lock() {
+                    *slot = Some((out.clone(), tx));
+                    Some(rx)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
-        }
-        if let Some(ref pw) = self.preview_worker {
-            let (tx, rx) = mpsc::sync_channel(1);
-            if let Ok(mut slot) = pw.screenshot_req.lock() {
-                *slot = Some((out.clone(), tx));
-            }
-            if let Ok(res) = rx.recv_timeout(Duration::from_millis(1500)) {
-                return res.map(|_| out_str);
-            }
-        }
-
+        } else {
+            None
+        };
         let mode = if self.config.mode == CaptureMode::AudioOnly {
             CaptureMode::Display
         } else {
             self.config.mode
         };
-        let target_id = self.config.target_id;
-        let cursor = self.config.capture_cursor;
-        let borderless = self.config.borderless_capture;
-        let out_clone = out.clone();
-
-        let res = thread::spawn(move || -> Result<(), String> {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let _ = RoInitialize(RO_INIT_MULTITHREADED);
-            }
-            let r = (|| -> Result<(), String> {
-                let d3d = D3dContext::new().map_err(|e| e.to_string())?;
-                let cap = WgcCapture::start(&d3d, mode, target_id, cursor, borderless)
-                    .map_err(|e| e.to_string())?;
-                let deadline = Instant::now() + Duration::from_millis(1200);
-                while cap.sequence() == 0 && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                let Some((tex, _, _)) = cap.latest_texture() else {
-                    return Err("Не удалось получить кадр для скриншота".to_string());
-                };
-                save_bgra_texture_to_png(&d3d, &tex, &out_clone).map_err(|e| e.to_string())?;
-                Ok(())
-            })();
-            unsafe {
-                RoUninitialize();
-                CoUninitialize();
-            }
-            r
-        })
-        .join()
-        .map_err(|_| "Ошибка потока скриншота".to_string())?;
-
-        res?;
-        Ok(out_str)
+        ScreenshotPlan {
+            out,
+            rec_rx,
+            preview_rx,
+            mode,
+            target_id: self.config.target_id,
+            capture_cursor: self.config.capture_cursor,
+            borderless: self.config.borderless_capture,
+        }
     }
 
     fn reap_finished_recording(&mut self) {
@@ -752,10 +817,32 @@ impl RecXController {
             .unwrap_or_default();
 
         let file_size_bytes = if self.active_recording.is_some() && !output_path.is_empty() {
-            std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0)
+            if self.last_size_check.elapsed() >= Duration::from_millis(500) {
+                self.last_size_check = Instant::now();
+                self.cached_file_size =
+                    std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(self.cached_file_size);
+            }
+            self.cached_file_size
         } else {
-            self.metrics.file_size_bytes.load(Ordering::Relaxed)
+            let sz = self.metrics.file_size_bytes.load(Ordering::Relaxed);
+            self.cached_file_size = sz;
+            sz
         };
+
+        if self.last_disk_check.elapsed() >= Duration::from_secs(2) {
+            self.last_disk_check = Instant::now();
+            self.cached_disk_free_gb = disk_free_gb(&self.config.output_dir);
+        }
+        let free_gb = self.cached_disk_free_gb;
+        if free_gb > 0.0 && free_gb < 0.5 {
+            if let Some(ref rec) = self.active_recording {
+                if !rec.stop_flag.swap(true, Ordering::AcqRel) {
+                    if let Ok(mut err) = self.metrics.last_error.lock() {
+                        *err = "Мало места на диске (<500 МБ) — запись остановлена".to_string();
+                    }
+                }
+            }
+        }
 
         TelemetrySnapshot {
             state: self.metrics.get_state(),
@@ -777,7 +864,7 @@ impl RecXController {
             mic_peak,
             process_ram_mb: process_ram_mb(),
             process_cpu_pct: self.last_cpu_pct,
-            disk_free_gb: disk_free_gb(&self.config.output_dir),
+            disk_free_gb: free_gb,
             preview_active: self.metrics.preview_active.load(Ordering::Relaxed),
             preview_width: self.metrics.preview_width.load(Ordering::Relaxed),
             preview_height: self.metrics.preview_height.load(Ordering::Relaxed),
@@ -794,9 +881,15 @@ impl RecXController {
     pub fn shutdown(&mut self) {
         self.hotkeys.stop();
         let _ = self.stop_recording_blocking();
-        self.stop_preview_worker();
-        if let Some(idle) = self.idle_audio.take() {
-            idle.stop_detached();
+        if let Some(mut pw) = self.preview_worker.take() {
+            pw.stop_flag.store(true, Ordering::Release);
+            if let Some(j) = pw.join.take() {
+                let _ = j.join();
+            }
+        }
+        self.metrics.preview_active.store(false, Ordering::Release);
+        if let Some(mut idle) = self.idle_audio.take() {
+            idle.stop();
         }
     }
 }
@@ -837,7 +930,8 @@ fn run_idle_preview_thread(
         let full_range = color_range == ColorRange::Full;
         let (max_w, max_h) = match preview_quality {
             PreviewQuality::Compressed => (640.0, 360.0),
-            PreviewQuality::Sharp | PreviewQuality::Exact => (1280.0, 720.0),
+            PreviewQuality::Sharp => (1280.0, 720.0),
+            PreviewQuality::Exact => (3840.0, 2160.0),
         };
 
         let mut last_seq = 0u64;
@@ -958,7 +1052,8 @@ fn run_idle_preview_thread(
                 }
                 last_notify = Instant::now();
             }
-            thread::sleep(Duration::from_millis(42));
+            let sleep_ms = if preview_quality == PreviewQuality::Exact { 16 } else { 42 };
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
         Ok(())
     })();
@@ -1173,8 +1268,16 @@ fn run_video_recording(
         .map(|(_, w, h)| (w, h))
         .unwrap_or_else(|| capture.initial_size());
     let (out_w, out_h) = compute_output_size(init_sw, init_sh, cfg.resolution);
-    let fps = cfg.fps.clamp(24, 120);
-    let with_audio = cfg.record_system_audio || cfg.record_mic;
+    let fps = cfg.fps.clamp(15, 240);
+    unsafe {
+        let _ = windows::Win32::System::Threading::SetThreadPriority(
+            windows::Win32::System::Threading::GetCurrentThread(),
+            windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+        );
+    }
+    let has_any_audio = cfg.record_system_audio || cfg.record_mic;
+    // Всегда пишем AAC-дорожку в MP4, иначе Telegram/Discord определяют видео как GIF.
+    let with_audio = true;
 
     let mut encoder = Mp4Encoder::create_video_mp4(
         output_path,
@@ -1241,7 +1344,7 @@ fn run_video_recording(
     let mut prev_dims = (0u32, 0u32);
     let mut last_preview_time = Instant::now();
 
-    let audio_engine = if with_audio {
+    let audio_engine = if has_any_audio {
         let eng = AudioEngine::start(
             cfg.record_system_audio,
             cfg.record_mic,
@@ -1250,6 +1353,7 @@ fn run_video_recording(
             cfg.system_volume,
             cfg.mic_volume,
         );
+        eng.set_mic_noise_suppression(cfg.mic_noise_suppression);
         eng.set_recording(true);
         Some(eng)
     } else {
@@ -1281,6 +1385,14 @@ fn run_video_recording(
         let paused = pause_flag.load(Ordering::Acquire);
         clock.set_paused(paused);
         if paused {
+            if let Some((shot_path, tx)) = screenshot_req.lock().ok().and_then(|mut s| s.take()) {
+                let r = if let Some((src_tex, _, _)) = capture.latest_texture() {
+                    save_bgra_texture_to_png(&d3d, &src_tex, &shot_path).map_err(|e| e.to_string())
+                } else {
+                    Err("Нет доступного кадра для скриншота".to_string())
+                };
+                let _ = tx.send(r);
+            }
             if let Some(ref eng) = audio_engine {
                 eng.drain_rings();
             }
@@ -1290,13 +1402,13 @@ fn run_video_recording(
 
         let now_hns = clock.elapsed_hns();
 
-        if let Some(ref eng) = audio_engine {
-            while ((audio_chunk_idx as i64) * audio_dur_hns) <= now_hns {
-                let pts = (audio_chunk_idx as i64) * audio_dur_hns;
+        while ((audio_chunk_idx as i64) * audio_dur_hns) <= now_hns {
+            let pts = (audio_chunk_idx as i64) * audio_dur_hns;
+            if let Some(ref eng) = audio_engine {
                 eng.mix_chunk_20ms(&mut audio_pcm);
-                let _ = encoder.write_pcm_audio(&audio_pcm, pts, audio_dur_hns);
-                audio_chunk_idx += 1;
             }
+            let _ = encoder.write_pcm_audio(&audio_pcm, pts, audio_dur_hns);
+            audio_chunk_idx += 1;
         }
 
         let target_video_hns = (frame_idx as i64) * frame_dur_hns;
@@ -1386,7 +1498,7 @@ fn run_video_recording(
                 .preview_active
                 .store(want_live_preview, Ordering::Relaxed);
 
-            if want_live_preview && last_preview_time.elapsed() >= Duration::from_millis(66) {
+            if want_live_preview && last_preview_time.elapsed() >= Duration::from_millis(200) {
                 last_preview_time = Instant::now();
                 let (pw, ph) = compute_preview_size(sw, sh);
                 if prev_dims != (pw, ph) || prev_stage.is_none() {

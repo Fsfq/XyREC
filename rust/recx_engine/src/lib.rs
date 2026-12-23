@@ -69,8 +69,11 @@ pub extern "C" fn recx_free_string(ptr: *mut c_char) {
     }
 }
 
+static HOST_HWND: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 #[no_mangle]
 pub extern "C" fn recx_set_host_hwnd(hwnd: i64) {
+    HOST_HWND.store(hwnd, Ordering::Release);
     if let Ok(ctrl) = engine().lock() {
         ctrl.set_host_hwnd(hwnd);
     }
@@ -186,12 +189,16 @@ pub extern "C" fn recx_stop_recording() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn recx_take_screenshot() -> *mut c_char {
-    let resp = match engine().lock() {
-        Ok(mut ctrl) => match ctrl.take_screenshot() {
+    let plan = match engine().lock() {
+        Ok(mut ctrl) => Ok(ctrl.prepare_screenshot()),
+        Err(_) => Err("Lock error".to_string()),
+    };
+    let resp = match plan {
+        Ok(p) => match p.execute() {
             Ok(path) => serde_json::json!({ "ok": true, "path": path }).to_string(),
             Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         },
-        Err(_) => serde_json::json!({ "ok": false, "error": "Lock error" }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
     };
     to_c_string(resp)
 }
@@ -250,7 +257,7 @@ pub extern "C" fn recx_pick_output_folder() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn recx_window_action(action: i32) {
-    let hwnd = engine().lock().map(|c| c.host_hwnd()).unwrap_or(0);
+    let hwnd = HOST_HWND.load(Ordering::Acquire);
     window_action(hwnd, action);
 }
 
