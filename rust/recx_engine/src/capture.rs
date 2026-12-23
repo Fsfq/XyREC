@@ -66,7 +66,7 @@ impl WgcCapture {
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &d3d.winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            3,
+            2,
             size,
         )?;
 
@@ -97,7 +97,7 @@ impl WgcCapture {
             Direct3D11CaptureFramePool,
             windows::core::IInspectable,
         >::new(move |pool, _| {
-            if cb_closed.load(Ordering::Relaxed) {
+            if cb_closed.load(Ordering::Acquire) {
                 return Ok(());
             }
             let Some(pool) = pool.as_ref() else {
@@ -120,6 +120,7 @@ impl WgcCapture {
                         let w = desc.Width.max(16);
                         let h = desc.Height.max(16);
 
+                        let mut recreate_size: Option<SizeInt32> = None;
                         if let Ok(mut guard) = cb_state.lock() {
                             let w_idx = guard.write_idx;
                             let need_alloc = guard.slots[w_idx].is_none()
@@ -169,13 +170,17 @@ impl WgcCapture {
                                     || content_size.Height != guard.pool_size.Height)
                             {
                                 guard.pool_size = content_size;
-                                let _ = pool.Recreate(
-                                    cb_winrt_dev.get(),
-                                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                    2,
-                                    content_size,
-                                );
+                                recreate_size = Some(content_size);
                             }
+                        }
+
+                        if let Some(new_size) = recreate_size {
+                            let _ = pool.Recreate(
+                                cb_winrt_dev.get(),
+                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                2,
+                                new_size,
+                            );
                         }
                     }
                 }
@@ -220,6 +225,10 @@ impl Drop for WgcCapture {
         self.closed.store(true, Ordering::Release);
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
+        if let Ok(mut guard) = self.frame_state.lock() {
+            guard.slots = [None, None];
+            guard.read_idx = None;
+        }
     }
 }
 

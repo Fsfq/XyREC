@@ -499,6 +499,56 @@ class TelemetrySnapshot {
       state == RecorderState.starting ||
       state == RecorderState.stopping;
 
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is TelemetrySnapshot &&
+        other.state == state &&
+        other.elapsedMs == elapsedMs &&
+        other.encodedFrames == encodedFrames &&
+        other.droppedFrames == droppedFrames &&
+        other.currentFps == currentFps &&
+        other.fileSizeBytes == fileSizeBytes &&
+        other.outputPath == outputPath &&
+        other.encoderLabel == encoderLabel &&
+        other.videoWidth == videoWidth &&
+        other.videoHeight == videoHeight &&
+        other.systemPeak == systemPeak &&
+        other.micPeak == micPeak &&
+        other.processRamMb == processRamMb &&
+        other.processCpuPct == processCpuPct &&
+        other.diskFreeGb == diskFreeGb &&
+        other.previewActive == previewActive &&
+        other.previewWidth == previewWidth &&
+        other.previewHeight == previewHeight &&
+        other.lastError == lastError &&
+        other.pendingHotkey == pendingHotkey;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        state,
+        elapsedMs,
+        encodedFrames,
+        droppedFrames,
+        currentFps,
+        fileSizeBytes,
+        outputPath,
+        encoderLabel,
+        videoWidth,
+        videoHeight,
+        systemPeak,
+        micPeak,
+        processRamMb,
+        processCpuPct,
+        diskFreeGb,
+        previewActive,
+        previewWidth,
+        previewHeight,
+        lastError,
+        pendingHotkey,
+      );
+
   factory TelemetrySnapshot.fromJson(Map<String, dynamic> j) =>
       TelemetrySnapshot(
         state: switch (j['state']) {
@@ -583,6 +633,8 @@ class RecXController extends ChangeNotifier {
   SourcesSnapshot sources = const SourcesSnapshot();
   final ValueNotifier<TelemetrySnapshot> telemetryNotifier =
       ValueNotifier(const TelemetrySnapshot());
+  final ValueNotifier<Md3eMotionScheme> motionSchemeNotifier =
+      ValueNotifier(Md3eMotionScheme.expressive);
   TelemetrySnapshot get telemetry => telemetryNotifier.value;
   List<RecordingEntry> recordings = const [];
   int previewTextureId = -1;
@@ -606,6 +658,7 @@ class RecXController extends ChangeNotifier {
       final cfgMap =
           jsonDecode(_bindings.getConfigJson()) as Map<String, dynamic>;
       config = RecordingConfig.fromJson(cfgMap);
+      motionSchemeNotifier.value = motionScheme;
     } catch (e) {
       debugPrint('RecXController._loadInitial error: $e');
     }
@@ -622,26 +675,35 @@ class RecXController extends ChangeNotifier {
   }
 
   void _startPolling() {
+    _syncPollInterval();
+  }
+
+  int _currentPollMs = 0;
+  DateTime? _miniModeHoldUntil;
+
+  void _syncPollInterval() {
+    final int targetMs = miniMode
+        ? 800
+        : telemetry.isActive
+            ? 80
+            : 160;
+    if (_currentPollMs == targetMs && _pollTimer != null) return;
+    _currentPollMs = targetMs;
     _pollTimer?.cancel();
-    _pollTimer = Timer.periodic(const Duration(milliseconds: 80), (_) {
+    _pollTimer = Timer.periodic(Duration(milliseconds: targetMs), (_) {
       _pollTick();
     });
   }
 
-  int _slowTickDiv = 0;
-  DateTime? _miniModeHoldUntil;
-
   void _pollTick() {
-    if (!telemetry.isActive) {
-      _slowTickDiv = (_slowTickDiv + 1) % 2;
-      if (_slowTickDiv != 0) return;
-    }
+    bool shouldNotify = false;
+    bool toasted = false;
 
     if (previewTextureId < 0) {
       final tid = _bindings.getTextureId();
       if (tid >= 0) {
         previewTextureId = tid;
-        notifyListeners();
+        shouldNotify = true;
       }
     }
 
@@ -650,7 +712,7 @@ class RecXController extends ChangeNotifier {
       final nativeMini = _bindings.getMiniMode();
       if (nativeMini != miniMode) {
         miniMode = nativeMini;
-        notifyListeners();
+        shouldNotify = true;
       }
     }
 
@@ -671,17 +733,24 @@ class RecXController extends ChangeNotifier {
         if (saved.isNotEmpty && next.lastError.isEmpty) {
           final name = saved.split('\\').last;
           _emitToast('Сохранено: $name');
+          toasted = true;
         } else {
-          notifyListeners();
+          shouldNotify = true;
         }
       } else if (stateChanged) {
-        notifyListeners();
+        shouldNotify = true;
       }
 
       if (next.lastError.isNotEmpty && next.lastError != prev.lastError) {
         _pendingSavedPath = '';
         _emitToast(next.lastError);
+        toasted = true;
       }
+
+      if (shouldNotify && !toasted) {
+        notifyListeners();
+      }
+      _syncPollInterval();
 
       if (next.pendingHotkey == 1) {
         toggleRecording();
@@ -690,7 +759,12 @@ class RecXController extends ChangeNotifier {
       } else if (next.pendingHotkey == 3) {
         takeScreenshot();
       }
-    } catch (_) {}
+    } catch (_) {
+      if (shouldNotify) {
+        notifyListeners();
+      }
+      _syncPollInterval();
+    }
   }
 
   void setActiveTab(int index) {
@@ -754,6 +828,7 @@ class RecXController extends ChangeNotifier {
   void updateConfig(RecordingConfig next, {bool notify = true}) {
     if (_bindings.setConfigJson(jsonEncode(next.toJson()))) {
       config = next;
+      motionSchemeNotifier.value = motionScheme;
       if (notify) notifyListeners();
     } else {
       _emitToast('Не удалось сохранить настройки');
@@ -849,7 +924,6 @@ class RecXController extends ChangeNotifier {
   void togglePause() {
     if (!telemetry.isActive) return;
     _bindings.pauseRecording(!telemetry.isPaused);
-    notifyListeners();
     _pollTick();
   }
 
@@ -946,6 +1020,7 @@ class RecXController extends ChangeNotifier {
     miniMode = !miniMode;
     _miniModeHoldUntil = DateTime.now().add(const Duration(milliseconds: 350));
     _bindings.windowAction(miniMode ? 5 : 6);
+    _syncPollInterval();
     notifyListeners();
   }
   void forceQuit() => _bindings.windowAction(7);
@@ -961,6 +1036,7 @@ class RecXController extends ChangeNotifier {
     _countdownTimer?.cancel();
     _pollTimer?.cancel();
     telemetryNotifier.dispose();
+    motionSchemeNotifier.dispose();
     super.dispose();
   }
 }

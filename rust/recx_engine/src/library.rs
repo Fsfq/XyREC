@@ -188,8 +188,9 @@ fn probe_mf_metadata_cached(path: &Path, size: u64, mtime: u64) -> (u64, u32, u3
     }
     let val = probe_mf_metadata(path);
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 512 {
+        if guard.len() > 128 {
             guard.clear();
+            guard.shrink_to_fit();
         }
         guard.insert(key, val);
     }

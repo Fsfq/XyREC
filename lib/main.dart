@@ -10,6 +10,9 @@ import 'widgets/window_titlebar.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  PaintingBinding.instance.imageCache
+    ..maximumSize = 8
+    ..maximumSizeBytes = 2 * 1024 * 1024;
   runApp(const RecXApp());
 }
 
@@ -43,12 +46,13 @@ class _RecXAppState extends State<RecXApp> {
       title: 'XyREC',
       debugShowCheckedModeBanner: false,
       theme: _theme,
-      home: AnimatedBuilder(
-        animation: _controller,
-        builder: (context, _) {
+      home: ValueListenableBuilder<Md3eMotionScheme>(
+        valueListenable: _controller.motionSchemeNotifier,
+        child: _RecXShell(controller: _controller),
+        builder: (context, scheme, child) {
           return Md3eMotionProvider(
-            scheme: _controller.motionScheme,
-            child: _RecXShell(controller: _controller),
+            scheme: scheme,
+            child: child!,
           );
         },
       ),
@@ -68,10 +72,17 @@ class _RecXShellState extends State<_RecXShell> {
   int _selectedIndex = 0;
   bool _railExpanded = false;
   int _lastShownToast = 0;
+  bool _lastRecording = false;
+  bool _lastPaused = false;
+  int _lastRecordingsCount = 0;
+  final List<bool> _tabVisited = [true, false, false];
 
   @override
   void initState() {
     super.initState();
+    _lastRecording = widget.controller.telemetry.isRecording;
+    _lastPaused = widget.controller.telemetry.isPaused;
+    _lastRecordingsCount = widget.controller.recordings.length;
     widget.controller.addListener(_onControllerUpdate);
   }
 
@@ -83,6 +94,17 @@ class _RecXShellState extends State<_RecXShell> {
 
   void _onControllerUpdate() {
     final c = widget.controller;
+    final rec = c.telemetry.isRecording;
+    final paused = c.telemetry.isPaused;
+    final count = c.recordings.length;
+    if (rec != _lastRecording ||
+        paused != _lastPaused ||
+        count != _lastRecordingsCount) {
+      _lastRecording = rec;
+      _lastPaused = paused;
+      _lastRecordingsCount = count;
+      if (mounted) setState(() {});
+    }
     if (c.toastCounter != _lastShownToast &&
         c.toastMessage != null &&
         c.toastMessage!.isNotEmpty &&
@@ -147,7 +169,10 @@ class _RecXShellState extends State<_RecXShell> {
                   onToggleExpand: () =>
                       setState(() => _railExpanded = !_railExpanded),
                   onSelect: (idx) {
-                    setState(() => _selectedIndex = idx);
+                    setState(() {
+                      _selectedIndex = idx;
+                      _tabVisited[idx] = true;
+                    });
                     ctrl.setActiveTab(idx);
                   },
                   footer: const SizedBox.shrink(),
@@ -156,21 +181,35 @@ class _RecXShellState extends State<_RecXShell> {
                 Expanded(
                   child: Container(
                     color: cs.surface,
-                    child: AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 220),
-                      switchInCurve: Curves.easeOutCubic,
-                      switchOutCurve: Curves.easeInCubic,
-                      transitionBuilder: (child, anim) {
-                        return FadeTransition(opacity: anim, child: child);
-                      },
-                      child: KeyedSubtree(
-                        key: ValueKey(_selectedIndex),
-                        child: switch (_selectedIndex) {
-                          0 => StudioScreen(controller: ctrl),
-                          1 => LibraryScreen(controller: ctrl),
-                          _ => SettingsScreen(controller: ctrl),
-                        },
-                      ),
+                    child: IndexedStack(
+                      index: _selectedIndex,
+                      children: [
+                        RepaintBoundary(
+                          child: ListenableBuilder(
+                            listenable: ctrl,
+                            builder: (context, _) =>
+                                StudioScreen(controller: ctrl),
+                          ),
+                        ),
+                        RepaintBoundary(
+                          child: _tabVisited[1]
+                              ? ListenableBuilder(
+                                  listenable: ctrl,
+                                  builder: (context, _) =>
+                                      LibraryScreen(controller: ctrl),
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                        RepaintBoundary(
+                          child: _tabVisited[2]
+                              ? ListenableBuilder(
+                                  listenable: ctrl,
+                                  builder: (context, _) =>
+                                      SettingsScreen(controller: ctrl),
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                      ],
                     ),
                   ),
                 ),

@@ -47,16 +47,18 @@ class RecXWindowTitleBar extends StatelessWidget {
                   Expanded(
                     child: Align(
                       alignment: Alignment.centerRight,
-                      child: ValueListenableBuilder<TelemetrySnapshot>(
-                        valueListenable: controller.telemetryNotifier,
-                        builder: (ctx, tel, _) => Text(
-                          '${tel.processCpuPct.toStringAsFixed(1)}% CPU   ${tel.processRamMb.toStringAsFixed(0)} МБ   ${tel.diskFreeGb.toStringAsFixed(1)} ГБ свободно',
-                          overflow: TextOverflow.ellipsis,
-                          maxLines: 1,
-                          style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
-                                color: cs.onSurfaceVariant,
-                                fontFeatures: Md3eTypography.tabular,
-                              ),
+                      child: RepaintBoundary(
+                        child: ValueListenableBuilder<TelemetrySnapshot>(
+                          valueListenable: controller.telemetryNotifier,
+                          builder: (ctx, tel, _) => Text(
+                            '${tel.processCpuPct.toStringAsFixed(1)}% CPU   ${tel.processRamMb.toStringAsFixed(0)} МБ   ${tel.diskFreeGb.toStringAsFixed(1)} ГБ свободно',
+                            overflow: TextOverflow.ellipsis,
+                            maxLines: 1,
+                            style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
+                                  color: cs.onSurfaceVariant,
+                                  fontFeatures: Md3eTypography.tabular,
+                                ),
+                          ),
                         ),
                       ),
                     ),

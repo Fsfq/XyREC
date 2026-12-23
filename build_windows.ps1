@@ -87,7 +87,7 @@ Pop-Location
 if ($resExit -ne 0) { throw "windres failed" }
 
 & "$LlvmMinGwBin\clang++.exe" `
-    -std=c++17 -O2 -municode -mwindows -static `
+    -std=c++17 -O2 -DNDEBUG -ffunction-sections -fdata-sections -municode -mwindows -static "-Wl,--gc-sections" -s `
     "-I$FlutterEngineRel" `
     "$RunnerSrc" `
     "$RunnerRes" `
@@ -107,7 +107,7 @@ $UninstTmp = Join-Path $BuildTmp "uninstall.exe"
 $UninstExe = Join-Path $Dist "uninstall.exe"
 
 & "$LlvmMinGwBin\clang++.exe" `
-    -std=c++17 -O2 -municode -mwindows -static `
+    -std=c++17 -O2 -DNDEBUG -ffunction-sections -fdata-sections -municode -mwindows -static "-Wl,--gc-sections" -s `
     "-I$(Join-Path $AsciiLink 'installer')" `
     "$UninstSrc" `
     "$RunnerRes" `
@@ -128,7 +128,7 @@ $SetupTmp = Join-Path $BuildTmp "XyREC_Setup.exe"
 $SetupOut = Join-Path $ReleaseDir "XyREC_Setup.exe"
 
 & "$LlvmMinGwBin\clang++.exe" `
-    -std=c++17 -O2 -municode -mwindows -static `
+    -std=c++17 -O2 -DNDEBUG -ffunction-sections -fdata-sections -municode -mwindows -static "-Wl,--gc-sections" -s `
     "-DXYREC_VERSION_W=L\`"$AppVersion\`"" `
     "-I$(Join-Path $AsciiLink 'installer')" `
     "$InstSrc" `

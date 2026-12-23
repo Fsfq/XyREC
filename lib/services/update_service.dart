@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-const String kAppVersion = '0.1.6';
+const String kAppVersion = '0.1.7';
 const String kGithubRepo = 'Fsfq/XyREC';
 
 class UpdateInfo {

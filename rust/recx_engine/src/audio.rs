@@ -7,7 +7,8 @@ use std::time::Duration;
 use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, EDataFlow, IAudioCaptureClient, IAudioClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
@@ -20,7 +21,7 @@ pub const AUDIO_CHANNELS: u16 = 2;
 pub const AUDIO_BITS: u16 = 16;
 pub const CHUNK_FRAMES_20MS: usize = 960;
 pub const CHUNK_SAMPLES_20MS: usize = CHUNK_FRAMES_20MS * 2;
-const MAX_RING_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize * 2) * 140 / 1000;
+const MAX_RING_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize * 2) * 100 / 1000;
 
 struct SharedAudioTrack {
     ring: Mutex<VecDeque<i16>>,
@@ -33,7 +34,7 @@ struct SharedAudioTrack {
 impl SharedAudioTrack {
     fn new(enabled: bool, volume: f32) -> Self {
         Self {
-            ring: Mutex::new(VecDeque::with_capacity(MAX_RING_SAMPLES)),
+            ring: Mutex::new(VecDeque::new()),
             peak_bits: AtomicU32::new(0.0f32.to_bits()),
             volume_bits: AtomicU32::new(volume.to_bits()),
             enabled: AtomicBool::new(enabled),
@@ -62,6 +63,23 @@ impl SharedAudioTrack {
             q.clear();
         }
     }
+
+    fn shrink_ring(&self) {
+        if let Ok(mut q) = self.ring.lock() {
+            q.clear();
+            q.shrink_to_fit();
+        }
+    }
+
+    fn reserve_ring(&self) {
+        if let Ok(mut q) = self.ring.lock() {
+            q.clear();
+            let need = MAX_RING_SAMPLES.saturating_sub(q.capacity());
+            if need > 0 {
+                q.reserve(need);
+            }
+        }
+    }
 }
 
 pub struct AudioEngine {
@@ -74,19 +92,21 @@ pub struct AudioEngine {
 }
 
 struct MicNsState {
-    hp_prev_in: f32,
-    hp_prev_out: f32,
+    hp_prev_in: [f32; 2],
+    hp_prev_out: [f32; 2],
     noise_floor: f32,
     gain: f32,
+    hangover_chunks: u8,
 }
 
 impl Default for MicNsState {
     fn default() -> Self {
         Self {
-            hp_prev_in: 0.0,
-            hp_prev_out: 0.0,
+            hp_prev_in: [0.0; 2],
+            hp_prev_out: [0.0; 2],
             noise_floor: 0.004,
             gain: 1.0,
+            hangover_chunks: 0,
         }
     }
 }
@@ -135,8 +155,15 @@ impl AudioEngine {
         self.system.recording.store(active, Ordering::Release);
         self.mic.recording.store(active, Ordering::Release);
         if active {
-            self.system.clear_ring();
-            self.mic.clear_ring();
+            if self.system.enabled.load(Ordering::Relaxed) {
+                self.system.reserve_ring();
+            }
+            if self.mic.enabled.load(Ordering::Relaxed) {
+                self.mic.reserve_ring();
+            }
+        } else {
+            self.system.shrink_ring();
+            self.mic.shrink_ring();
         }
     }
 
@@ -203,41 +230,80 @@ impl AudioEngine {
             None
         };
 
-        for i in 0..CHUNK_SAMPLES_20MS {
-            let s = if has_sys {
-                (sys_buf[i] as f32 / 32768.0) * sys_vol
+        let mut mic_hp = [0.0f32; CHUNK_SAMPLES_20MS];
+        let mut target_gain = 1.0f32;
+        if let Some(ref mut st) = ns {
+            let mut sum_sq = 0.0f32;
+            for frame in 0..CHUNK_FRAMES_20MS {
+                let idx = frame * 2;
+                let raw_l = (mic_buf[idx] as f32 / 32768.0) * mic_vol;
+                let raw_r = (mic_buf[idx + 1] as f32 / 32768.0) * mic_vol;
+                let hp_l = 0.989 * (st.hp_prev_out[0] + raw_l - st.hp_prev_in[0]);
+                st.hp_prev_in[0] = raw_l;
+                st.hp_prev_out[0] = hp_l;
+                let hp_r = 0.989 * (st.hp_prev_out[1] + raw_r - st.hp_prev_in[1]);
+                st.hp_prev_in[1] = raw_r;
+                st.hp_prev_out[1] = hp_r;
+                mic_hp[idx] = hp_l;
+                mic_hp[idx + 1] = hp_r;
+                sum_sq += 0.5 * (hp_l * hp_l + hp_r * hp_r);
+            }
+            let rms = (sum_sq / CHUNK_FRAMES_20MS as f32).sqrt();
+            if rms < st.noise_floor * 2.5 {
+                let alpha = if rms < st.noise_floor { 0.08 } else { 0.02 };
+                st.noise_floor = st.noise_floor * (1.0 - alpha) + rms * alpha;
+            }
+            let open_thresh = (st.noise_floor * 2.4).clamp(0.004, 0.045);
+            let close_thresh = open_thresh * 0.65;
+            if rms > open_thresh {
+                st.hangover_chunks = 9;
+                target_gain = 1.0;
+            } else if st.hangover_chunks > 0 {
+                st.hangover_chunks -= 1;
+                target_gain = 1.0;
+            } else if rms > close_thresh {
+                target_gain = (rms / open_thresh).powi(2).max(0.25);
             } else {
-                0.0
+                target_gain = 0.08;
+            }
+        }
+
+        for frame in 0..CHUNK_FRAMES_20MS {
+            let idx = frame * 2;
+            let (s_l, s_r) = if has_sys {
+                (
+                    (sys_buf[idx] as f32 / 32768.0) * sys_vol,
+                    (sys_buf[idx + 1] as f32 / 32768.0) * sys_vol,
+                )
+            } else {
+                (0.0, 0.0)
             };
-            let m = if has_mic {
-                let raw = (mic_buf[i] as f32 / 32768.0) * mic_vol;
+            let (m_l, m_r) = if has_mic {
                 if let Some(ref mut st) = ns {
-                    let hp = 0.989 * (st.hp_prev_out + raw - st.hp_prev_in);
-                    st.hp_prev_in = raw;
-                    st.hp_prev_out = hp;
-                    let abs_hp = hp.abs();
-                    if abs_hp < st.noise_floor * 2.5 {
-                        st.noise_floor = st.noise_floor * 0.999 + abs_hp * 0.001;
-                    }
-                    let thresh = (st.noise_floor * 2.2).clamp(0.004, 0.04);
-                    let target_gain = if abs_hp > thresh { 1.0 } else { (abs_hp / thresh).powi(2) * 0.15 };
-                    let coef = if target_gain > st.gain { 0.15 } else { 0.004 };
+                    let coef = if target_gain > st.gain { 0.08 } else { 0.004 };
                     st.gain += (target_gain - st.gain) * coef;
-                    hp * st.gain
+                    (mic_hp[idx] * st.gain, mic_hp[idx + 1] * st.gain)
                 } else {
-                    raw
+                    (
+                        (mic_buf[idx] as f32 / 32768.0) * mic_vol,
+                        (mic_buf[idx + 1] as f32 / 32768.0) * mic_vol,
+                    )
                 }
             } else {
-                0.0
+                (0.0, 0.0)
             };
-            let sum = s + m;
-            // Лимитер пиков
-            let limited = if sum.abs() > 0.92 {
-                sum.signum() * (0.92 + 0.08 * ((sum.abs() - 0.92) / 0.08).tanh())
+            let sum_l = s_l + m_l;
+            let sum_r = s_r + m_r;
+            let peak = sum_l.abs().max(sum_r.abs());
+            let (lim_l, lim_r) = if peak > 0.92 {
+                let target_peak = 0.92 + 0.08 * ((peak - 0.92) / 0.08).tanh();
+                let g = target_peak / peak;
+                (sum_l * g, sum_r * g)
             } else {
-                sum
+                (sum_l, sum_r)
             };
-            out[i] = (limited.clamp(-1.0, 1.0) * 32767.0) as i16;
+            out[idx] = (lim_l.clamp(-1.0, 1.0) * 32767.0) as i16;
+            out[idx + 1] = (lim_r.clamp(-1.0, 1.0) * 32767.0) as i16;
         }
     }
 
@@ -255,6 +321,36 @@ impl Drop for AudioEngine {
     }
 }
 
+#[link(name = "avrt")]
+extern "system" {
+    fn AvSetMmThreadCharacteristicsW(task_name: *const u16, task_index: *mut u32) -> *mut std::ffi::c_void;
+    fn AvRevertMmThreadCharacteristics(avrt_handle: *mut std::ffi::c_void) -> i32;
+}
+
+struct MmcssGuard(*mut std::ffi::c_void);
+
+impl MmcssGuard {
+    fn register_pro_audio() -> Self {
+        let name: [u16; 10] = [
+            b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16,
+            b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+        ];
+        let mut idx = 0u32;
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut idx) };
+        Self(handle)
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(self.0);
+            }
+        }
+    }
+}
+
 fn capture_wasapi_loop(
     flow: EDataFlow,
     loopback: bool,
@@ -265,9 +361,34 @@ fn capture_wasapi_loop(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
+    let _mmcss = MmcssGuard::register_pro_audio();
 
-    let _ = run_wasapi_inner(flow, loopback, &device_id, &stop, &track);
-    track.set_peak(0.0);
+    let mut backoff_ms = 250u64;
+    while !stop.load(Ordering::Relaxed) {
+        let started = std::time::Instant::now();
+        let res = run_wasapi_inner(flow, loopback, &device_id, &stop, &track);
+        track.set_peak(0.0);
+        if stop.load(Ordering::Relaxed) || res.is_ok() {
+            break;
+        }
+        if started.elapsed() >= Duration::from_secs(2) {
+            backoff_ms = 250;
+        }
+        let mut slept = 0u64;
+        while slept < backoff_ms && !stop.load(Ordering::Relaxed) {
+            if track.recording.load(Ordering::Relaxed) {
+                if let Ok(mut q) = track.ring.lock() {
+                    if q.len() + CHUNK_SAMPLES_20MS <= MAX_RING_SAMPLES {
+                        let new_len = q.len() + CHUNK_SAMPLES_20MS;
+                        q.resize(new_len, 0i16);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+            slept += 20;
+        }
+        backoff_ms = (backoff_ms * 2).min(2000);
+    }
 
     unsafe {
         CoUninitialize();
@@ -331,9 +452,17 @@ fn run_wasapi_inner(
         audio_client.Start()?;
 
         let mut smooth_peak = 0.0f32;
+        let mut scratch: Vec<i16> = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
             if packet_len == 0 {
+                if !track.recording.load(Ordering::Relaxed) && scratch.capacity() > 0 {
+                    scratch.clear();
+                    scratch.shrink_to_fit();
+                } else if scratch.capacity() > CHUNK_SAMPLES_20MS * 4 {
+                    scratch.clear();
+                    scratch.shrink_to_fit();
+                }
                 smooth_peak *= 0.84;
                 if smooth_peak < 0.002 {
                     smooth_peak = 0.0;
@@ -347,10 +476,16 @@ fn run_wasapi_inner(
                 let mut data_ptr = std::ptr::null_mut();
                 let mut num_frames = 0u32;
                 let mut buf_flags = 0u32;
-                if capture_client
+                if let Err(err) = capture_client
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
-                    .is_err()
                 {
+                    let code = err.code();
+                    if code == AUDCLNT_E_DEVICE_INVALIDATED
+                        || code == AUDCLNT_E_RESOURCES_INVALIDATED
+                    {
+                        let _ = audio_client.Stop();
+                        return Err(err);
+                    }
                     break;
                 }
 
@@ -360,6 +495,8 @@ fn run_wasapi_inner(
 
                 let vol = track.volume();
                 let mut local_peak = 0.0f32;
+                let is_rec = track.recording.load(Ordering::Relaxed);
+                let mut copied_to_scratch = false;
 
                 if !is_silent && sample_count > 0 {
                     let samples = std::slice::from_raw_parts(data_ptr as *const i16, sample_count);
@@ -370,25 +507,34 @@ fn run_wasapi_inner(
                         }
                     }
 
-                    if track.recording.load(Ordering::Relaxed) {
-                        if let Ok(mut q) = track.ring.lock() {
-                            if q.len() + sample_count > MAX_RING_SAMPLES {
-                                let overflow = (q.len() + sample_count) - MAX_RING_SAMPLES;
-                                let drop_n = overflow.min(q.len());
-                                q.drain(..drop_n);
-                            }
-                            q.extend(samples.iter().copied());
-                        }
-                    }
-                } else if track.recording.load(Ordering::Relaxed) && sample_count > 0 {
-                    if let Ok(mut q) = track.ring.lock() {
-                        if q.len() + sample_count <= MAX_RING_SAMPLES {
-                            q.extend(std::iter::repeat(0i16).take(sample_count));
-                        }
+                    if is_rec {
+                        scratch.clear();
+                        scratch.extend_from_slice(samples);
+                        copied_to_scratch = true;
                     }
                 }
 
                 let _ = capture_client.ReleaseBuffer(num_frames);
+
+                if is_rec && sample_count > 0 {
+                    if copied_to_scratch {
+                        if let Ok(mut q) = track.ring.lock() {
+                            if q.len() + scratch.len() > MAX_RING_SAMPLES {
+                                let overflow = (q.len() + scratch.len()) - MAX_RING_SAMPLES;
+                                let drop_n = overflow.min(q.len());
+                                q.drain(..drop_n);
+                            }
+                            q.extend(scratch.iter().copied());
+                        }
+                    } else if is_silent {
+                        if let Ok(mut q) = track.ring.lock() {
+                            if q.len() + sample_count <= MAX_RING_SAMPLES {
+                                let new_len = q.len() + sample_count;
+                                q.resize(new_len, 0i16);
+                            }
+                        }
+                    }
+                }
 
                 let visual = local_peak.clamp(0.0, 1.0).powf(0.62);
                 smooth_peak = if visual > smooth_peak {

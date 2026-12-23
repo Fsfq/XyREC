@@ -117,6 +117,8 @@ pub fn list_windows(exclude_hwnd: i64) -> Vec<WindowInfo> {
     let mut ctx = WindowEnumCtx {
         exclude: exclude_hwnd as isize,
         items: Vec::new(),
+        title_buf: Vec::new(),
+        path_buf: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(
@@ -173,12 +175,15 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return BOOL(1);
     }
 
-    let mut buf = vec![0u16; (title_len + 1) as usize];
-    let read = GetWindowTextW(hwnd, &mut buf);
+    let need = (title_len + 1) as usize;
+    if ctx.title_buf.len() < need {
+        ctx.title_buf.resize(need, 0);
+    }
+    let read = GetWindowTextW(hwnd, &mut ctx.title_buf[..need]);
     if read <= 0 {
         return BOOL(1);
     }
-    let title = String::from_utf16_lossy(&buf[..read as usize])
+    let title = String::from_utf16_lossy(&ctx.title_buf[..read as usize])
         .trim()
         .to_string();
     if title.is_empty()
@@ -193,7 +198,8 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    let process_name = get_process_name(pid).unwrap_or_else(|| "App".to_string());
+    let process_name =
+        get_process_name(pid, &mut ctx.path_buf).unwrap_or_else(|| "App".to_string());
 
     ctx.items.push(WindowInfo {
         id: hwnd.0 as isize as i64,
@@ -209,15 +215,19 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 struct WindowEnumCtx {
     exclude: isize,
     items: Vec<WindowInfo>,
+    title_buf: Vec<u16>,
+    path_buf: Vec<u16>,
 }
 
-fn get_process_name(pid: u32) -> Option<String> {
+fn get_process_name(pid: u32, buf: &mut Vec<u16>) -> Option<String> {
     if pid == 0 {
         return None;
     }
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 512];
+        if buf.len() < 512 {
+            buf.resize(512, 0);
+        }
         let mut size = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
             handle,

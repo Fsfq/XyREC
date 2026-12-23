@@ -419,13 +419,13 @@ void BuildHits(RECT rc) {
     float pri_w = S(138);
     float sec_w = S(96);
     g_state->hits.push_back(preserve({kHitPrimary, Gdiplus::RectF(w - pad - pri_w, btn_y, pri_w, btn_h)}));
-    g_state->hits.push_back(preserve({kHitCancel, Gdiplus::RectF(w - pad - pri_w - S(10) - sec_w, btn_y, sec_w, btn_h)}));
+    g_state->hits.push_back(preserve({kHitCancel, Gdiplus::RectF(w - pad - pri_w - S(3) - sec_w, btn_y, sec_w, btn_h)}));
   } else if (g_state->page == kPageDone) {
     float pri_w = S(138);
     g_state->hits.push_back(preserve({kHitPrimary, Gdiplus::RectF(w - pad - pri_w, btn_y, pri_w, btn_h)}));
     if (g_state->install_ok) {
       float open_w = S(140);
-      g_state->hits.push_back(preserve({kHitOpenDir, Gdiplus::RectF(w - pad - pri_w - S(10) - open_w, btn_y, open_w, btn_h)}));
+      g_state->hits.push_back(preserve({kHitOpenDir, Gdiplus::RectF(w - pad - pri_w - S(3) - open_w, btn_y, open_w, btn_h)}));
       float row_w = w - pad * 2;
       g_state->hits.push_back(preserve({kHitChkLaunch, Gdiplus::RectF(pad, S(214), row_w, S(36))}));
     }
@@ -449,6 +449,43 @@ void BuildAsymRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, fl
   path.AddArc(r.X + r.Width - dr, r.Y + r.Height - dr, dr, dr, 0, 90);
   path.AddArc(r.X, r.Y + r.Height - dl, dl, dl, 90, 90);
   path.CloseFigure();
+}
+
+void DrawConnectedButton(
+    Gdiplus::Graphics& g,
+    const Gdiplus::FontFamily& fam,
+    const HitRect& hr,
+    const wchar_t* text,
+    bool primary,
+    float rl,
+    float rr,
+    float font_px) {
+  Gdiplus::GraphicsPath gp;
+  BuildAsymRoundRect(gp, hr.rect, rl, rr);
+  if (primary) {
+    int lum = hr.pressed ? 215 : static_cast<int>(255 - 20 * hr.hover_t);
+    Gdiplus::SolidBrush bg(Gdiplus::Color(255, lum, lum, lum));
+    g.FillPath(&bg, &gp);
+    Gdiplus::SolidBrush fg(Gdiplus::Color(255, 0, 0, 0));
+    Gdiplus::Font f(&fam, font_px, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat fmt;
+    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    g.DrawString(text, -1, &f, hr.rect, &fmt, &fg);
+  } else {
+    int lum = hr.pressed ? 46 : static_cast<int>(18 + 18 * hr.hover_t);
+    int b_lum = 42 + static_cast<int>(20 * hr.hover_t);
+    Gdiplus::SolidBrush bg(Gdiplus::Color(255, lum, lum, lum));
+    Gdiplus::Pen bd(Gdiplus::Color(255, b_lum, b_lum, b_lum), 1.0f);
+    g.FillPath(&bg, &gp);
+    g.DrawPath(&bd, &gp);
+    Gdiplus::SolidBrush fg(Gdiplus::Color(255, 242, 242, 242));
+    Gdiplus::Font f(&fam, font_px, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat fmt;
+    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    g.DrawString(text, -1, &f, hr.rect, &fmt, &fg);
+  }
 }
 
 void PaintWindow(HWND hwnd) {
@@ -567,10 +604,10 @@ void PaintWindow(HWND hwnd) {
     }
 
     if (const auto* cancel_btn = FindHit(kHitCancel)) {
-      DrawPillButton(g, *fam, *cancel_btn, L"Отмена", false, S(13));
+      DrawConnectedButton(g, *fam, *cancel_btn, L"Отмена", false, cancel_btn->rect.Height * 0.5f, S(4), S(13));
     }
     if (const auto* inst_btn = FindHit(kHitPrimary)) {
-      DrawPillButton(g, *fam, *inst_btn, g_state->is_update ? L"Обновить" : L"Установить", true, S(13));
+      DrawConnectedButton(g, *fam, *inst_btn, g_state->is_update ? L"Обновить" : L"Установить", true, S(4), inst_btn->rect.Height * 0.5f, S(13));
     }
   } else if (g_state->page == kPageInstalling) {
     g.DrawString(g_state->is_update ? L"Обновление XyREC" : L"Установка XyREC", -1, &title_font,
@@ -624,10 +661,10 @@ void PaintWindow(HWND hwnd) {
       float foot_y = static_cast<float>(ch) - S(68);
       g.DrawLine(&div_pen, 1.0f, foot_y, static_cast<float>(cw) - 1.0f, foot_y);
       if (const auto* open_btn = FindHit(kHitOpenDir)) {
-        DrawPillButton(g, *fam, *open_btn, L"Открыть папку", false, S(13));
+        DrawConnectedButton(g, *fam, *open_btn, L"Открыть папку", false, open_btn->rect.Height * 0.5f, S(4), S(13));
       }
       if (const auto* done_btn = FindHit(kHitPrimary)) {
-        DrawPillButton(g, *fam, *done_btn, L"Готово", true, S(13));
+        DrawConnectedButton(g, *fam, *done_btn, L"Готово", true, S(4), done_btn->rect.Height * 0.5f, S(13));
       }
     } else {
       g.DrawString(L"Ошибка установки", -1, &title_font,

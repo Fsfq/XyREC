@@ -164,12 +164,16 @@ class _StudioScreenState extends State<StudioScreen> {
                 const SizedBox(height: 12),
 
                 Expanded(
-                  child: PreviewStage(controller: controller),
+                  child: RepaintBoundary(
+                    child: PreviewStage(controller: controller),
+                  ),
                 ),
 
                 const SizedBox(height: 12),
 
-                _TransportBar(controller: controller),
+                RepaintBoundary(
+                  child: _TransportBar(controller: controller),
+                ),
               ],
             ),
           ),
@@ -211,7 +215,9 @@ class _StudioScreenState extends State<StudioScreen> {
                         : const SizedBox.shrink(),
                   ),
                   const Divider(height: 28),
-                  _AudioSection(controller: controller),
+                  RepaintBoundary(
+                    child: _AudioSection(controller: controller),
+                  ),
                 ],
               ),
             ),

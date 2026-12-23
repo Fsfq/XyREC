@@ -23,8 +23,8 @@ use crate::audio::{AudioEngine, CHUNK_SAMPLES_20MS};
 use crate::capture::WgcCapture;
 use crate::d3d::{
     blt_convert, compute_output_size, compute_preview_size, compute_preview_size_for,
-    readback_bgra_tight, readback_bgra_to_rgba, save_bgra_texture_to_png, D3dContext,
-    GpuVideoConverter,
+    copy_to_staging, readback_bgra_tight, readback_bgra_to_rgba, save_bgra_texture_to_png,
+    try_readback_staging_to_rgba, D3dContext, GpuVideoConverter,
 };
 use crate::encoder::{Mp4Encoder, VideoInputPath, WavWriter};
 use crate::hotkeys::HotkeyListener;
@@ -63,11 +63,21 @@ impl PreviewFrameStore {
     fn update(&mut self, width: u32, height: u32, src: &[u8]) -> Option<(PreviewNotifyFn, usize)> {
         if self.rgba.len() != src.len() {
             self.rgba.resize(src.len(), 255);
+            if self.rgba.capacity() > src.len().saturating_mul(2) {
+                self.rgba.shrink_to_fit();
+            }
         }
         self.rgba.copy_from_slice(src);
         self.width = width;
         self.height = height;
         self.notify_target()
+    }
+
+    pub fn clear_and_shrink(&mut self) {
+        self.rgba.clear();
+        self.rgba.shrink_to_fit();
+        self.width = 0;
+        self.height = 0;
     }
 
     fn notify_target(&self) -> Option<(PreviewNotifyFn, usize)> {
@@ -206,6 +216,7 @@ struct SharedMetrics {
     preview_active: AtomicBool,
     preview_width: AtomicU32,
     preview_height: AtomicU32,
+    strings_ver: AtomicU64,
     output_path: Mutex<String>,
     encoder_label: Mutex<String>,
     last_error: Mutex<String>,
@@ -227,6 +238,7 @@ impl SharedMetrics {
             preview_active: AtomicBool::new(false),
             preview_width: AtomicU32::new(0),
             preview_height: AtomicU32::new(0),
+            strings_ver: AtomicU64::new(0),
             output_path: Mutex::new(String::new()),
             encoder_label: Mutex::new(String::new()),
             last_error: Mutex::new(String::new()),
@@ -263,7 +275,32 @@ impl SharedMetrics {
         if let Ok(mut e) = self.last_error.lock() {
             *e = msg;
         }
+        self.strings_ver.fetch_add(1, Ordering::Release);
         self.set_state(RecorderState::Error);
+    }
+
+    fn set_output_path(&self, path: String) {
+        if let Ok(mut p) = self.output_path.lock() {
+            *p = path;
+        }
+        self.strings_ver.fetch_add(1, Ordering::Release);
+    }
+
+    fn set_encoder_label(&self, label: String) {
+        if let Ok(mut l) = self.encoder_label.lock() {
+            *l = label;
+        }
+        self.strings_ver.fetch_add(1, Ordering::Release);
+    }
+
+    fn clear_error(&self) {
+        if let Ok(mut e) = self.last_error.lock() {
+            e.clear();
+            if e.capacity() > 128 {
+                e.shrink_to_fit();
+            }
+        }
+        self.strings_ver.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -371,6 +408,10 @@ pub struct RecXController {
     cached_disk_free_gb: f32,
     last_size_check: Instant,
     cached_file_size: u64,
+    cached_strings_ver: u64,
+    cached_output_path: String,
+    cached_encoder_label: String,
+    cached_last_error: String,
 }
 
 impl RecXController {
@@ -401,6 +442,10 @@ impl RecXController {
             cached_disk_free_gb: 0.0,
             last_size_check: Instant::now() - Duration::from_secs(10),
             cached_file_size: 0,
+            cached_strings_ver: 0,
+            cached_output_path: String::new(),
+            cached_encoder_label: String::new(),
+            cached_last_error: String::new(),
         };
         ctrl.sync_idle_audio();
         ctrl.sync_preview_worker();
@@ -469,6 +514,11 @@ impl RecXController {
 
     pub fn set_preview_enabled(&mut self, enabled: bool) {
         self.preview_enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            if let Ok(mut store) = self.preview_store.lock() {
+                store.clear_and_shrink();
+            }
+        }
         if self.active_recording.is_none() {
             self.sync_preview_worker();
         }
@@ -476,6 +526,11 @@ impl RecXController {
 
     pub fn set_window_visible(&mut self, visible: bool) {
         self.window_visible.store(visible, Ordering::Release);
+        if !visible {
+            if let Ok(mut store) = self.preview_store.lock() {
+                store.clear_and_shrink();
+            }
+        }
         if self.active_recording.is_none() {
             self.sync_preview_worker();
         }
@@ -485,19 +540,23 @@ impl RecXController {
         if self.active_recording.is_some() {
             return;
         }
-        let sig = (
-            self.config.record_system_audio,
-            self.config.record_mic,
-            self.config.system_audio_device_id.clone(),
-            self.config.mic_device_id.clone(),
-        );
-        if self.idle_audio.is_some() && self.idle_audio_sig == sig {
+        let unchanged = self.idle_audio_sig.0 == self.config.record_system_audio
+            && self.idle_audio_sig.1 == self.config.record_mic
+            && self.idle_audio_sig.2 == self.config.system_audio_device_id
+            && self.idle_audio_sig.3 == self.config.mic_device_id;
+        if self.idle_audio.is_some() && unchanged {
             if let Some(ref eng) = self.idle_audio {
                 eng.set_volumes(self.config.system_volume, self.config.mic_volume);
                 eng.set_mic_noise_suppression(self.config.mic_noise_suppression);
             }
             return;
         }
+        let sig = (
+            self.config.record_system_audio,
+            self.config.record_mic,
+            self.config.system_audio_device_id.clone(),
+            self.config.mic_device_id.clone(),
+        );
         if let Some(old) = self.idle_audio.take() {
             thread::spawn(move || drop(old));
         }
@@ -539,6 +598,9 @@ impl RecXController {
 
         if !want_preview {
             self.stop_preview_worker();
+            if let Ok(mut store) = self.preview_store.lock() {
+                store.clear_and_shrink();
+            }
             return;
         }
 
@@ -553,6 +615,13 @@ impl RecXController {
                 && pw.gpu_index == self.config.gpu_index
             {
                 return;
+            }
+            let quality_changed = pw.preview_quality != self.config.preview_quality
+                || pw.resolution != self.config.resolution;
+            if quality_changed {
+                if let Ok(mut store) = self.preview_store.lock() {
+                    store.clear_and_shrink();
+                }
             }
         }
 
@@ -636,11 +705,12 @@ impl RecXController {
             .current_fps_bits
             .store(0.0f32.to_bits(), Ordering::Release);
         self.metrics.file_size_bytes.store(0, Ordering::Release);
-        if let Ok(mut op) = self.metrics.output_path.lock() {
-            *op = output_str.clone();
-        }
-        if let Ok(mut err) = self.metrics.last_error.lock() {
-            err.clear();
+        self.metrics.set_output_path(output_str.clone());
+        self.metrics.clear_error();
+        if cfg.mode == CaptureMode::AudioOnly || cfg.eco_preview_during_record {
+            if let Ok(mut store) = self.preview_store.lock() {
+                store.clear_and_shrink();
+            }
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -809,25 +879,34 @@ impl RecXController {
             (0.0, 0.0)
         };
 
-        let output_path = self
-            .metrics
-            .output_path
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
-
-        let file_size_bytes = if self.active_recording.is_some() && !output_path.is_empty() {
-            if self.last_size_check.elapsed() >= Duration::from_millis(500) {
-                self.last_size_check = Instant::now();
-                self.cached_file_size =
-                    std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(self.cached_file_size);
+        let ver = self.metrics.strings_ver.load(Ordering::Acquire);
+        if ver != self.cached_strings_ver {
+            self.cached_strings_ver = ver;
+            if let Ok(op) = self.metrics.output_path.lock() {
+                self.cached_output_path.clone_from(&op);
             }
-            self.cached_file_size
-        } else {
-            let sz = self.metrics.file_size_bytes.load(Ordering::Relaxed);
-            self.cached_file_size = sz;
-            sz
-        };
+            if let Ok(el) = self.metrics.encoder_label.lock() {
+                self.cached_encoder_label.clone_from(&el);
+            }
+            if let Ok(le) = self.metrics.last_error.lock() {
+                self.cached_last_error.clone_from(&le);
+            }
+        }
+
+        let file_size_bytes =
+            if self.active_recording.is_some() && !self.cached_output_path.is_empty() {
+                if self.last_size_check.elapsed() >= Duration::from_millis(500) {
+                    self.last_size_check = Instant::now();
+                    self.cached_file_size = std::fs::metadata(&self.cached_output_path)
+                        .map(|m| m.len())
+                        .unwrap_or(self.cached_file_size);
+                }
+                self.cached_file_size
+            } else {
+                let sz = self.metrics.file_size_bytes.load(Ordering::Relaxed);
+                self.cached_file_size = sz;
+                sz
+            };
 
         if self.last_disk_check.elapsed() >= Duration::from_secs(2) {
             self.last_disk_check = Instant::now();
@@ -837,9 +916,12 @@ impl RecXController {
         if free_gb > 0.0 && free_gb < 0.5 {
             if let Some(ref rec) = self.active_recording {
                 if !rec.stop_flag.swap(true, Ordering::AcqRel) {
-                    if let Ok(mut err) = self.metrics.last_error.lock() {
-                        *err = "Мало места на диске (<500 МБ) — запись остановлена".to_string();
+                    self.metrics
+                        .set_error("Мало места на диске (<500 МБ) — запись остановлена".to_string());
+                    if let Ok(le) = self.metrics.last_error.lock() {
+                        self.cached_last_error.clone_from(&le);
                     }
+                    self.cached_strings_ver = self.metrics.strings_ver.load(Ordering::Acquire);
                 }
             }
         }
@@ -851,13 +933,8 @@ impl RecXController {
             dropped_frames: self.metrics.dropped_frames.load(Ordering::Relaxed),
             current_fps: f32::from_bits(self.metrics.current_fps_bits.load(Ordering::Relaxed)),
             file_size_bytes,
-            output_path,
-            encoder_label: self
-                .metrics
-                .encoder_label
-                .lock()
-                .map(|s| s.clone())
-                .unwrap_or_default(),
+            output_path: self.cached_output_path.clone(),
+            encoder_label: self.cached_encoder_label.clone(),
             video_width: self.metrics.video_width.load(Ordering::Relaxed),
             video_height: self.metrics.video_height.load(Ordering::Relaxed),
             system_peak: sys_peak,
@@ -868,12 +945,7 @@ impl RecXController {
             preview_active: self.metrics.preview_active.load(Ordering::Relaxed),
             preview_width: self.metrics.preview_width.load(Ordering::Relaxed),
             preview_height: self.metrics.preview_height.load(Ordering::Relaxed),
-            last_error: self
-                .metrics
-                .last_error
-                .lock()
-                .map(|s| s.clone())
-                .unwrap_or_default(),
+            last_error: self.cached_last_error.clone(),
             pending_hotkey: self.hotkeys.take_pending(),
         }
     }
@@ -888,6 +960,9 @@ impl RecXController {
             }
         }
         self.metrics.preview_active.store(false, Ordering::Release);
+        if let Ok(mut store) = self.preview_store.lock() {
+            store.clear_and_shrink();
+        }
         if let Some(mut idle) = self.idle_audio.take() {
             idle.stop();
         }
@@ -931,7 +1006,7 @@ fn run_idle_preview_thread(
         let (max_w, max_h) = match preview_quality {
             PreviewQuality::Compressed => (640.0, 360.0),
             PreviewQuality::Sharp => (1280.0, 720.0),
-            PreviewQuality::Exact => (3840.0, 2160.0),
+            PreviewQuality::Exact => (1920.0, 1080.0),
         };
 
         let mut last_seq = 0u64;
@@ -971,6 +1046,13 @@ fn run_idle_preview_thread(
                     if cur_pw != pw || cur_ph != ph || staging_tex.is_none() {
                         cur_pw = pw;
                         cur_ph = ph;
+                        drop(conv.take());
+                        drop(scaled_tex.take());
+                        drop(staging_tex.take());
+                        if rgba_buf.capacity() > (pw as usize * ph as usize * 4).saturating_mul(2) {
+                            rgba_buf.clear();
+                            rgba_buf.shrink_to_fit();
+                        }
                         conv = GpuVideoConverter::new(&d3d, sw, sh, pw, ph, false, true).ok();
                         scaled_tex = d3d.create_bgra_texture(pw, ph).ok();
                         staging_tex = d3d
@@ -1052,7 +1134,7 @@ fn run_idle_preview_thread(
                 }
                 last_notify = Instant::now();
             }
-            let sleep_ms = if preview_quality == PreviewQuality::Exact { 16 } else { 42 };
+            let sleep_ms = if preview_quality == PreviewQuality::Exact { 33 } else { 42 };
             thread::sleep(Duration::from_millis(sleep_ms));
         }
         Ok(())
@@ -1135,6 +1217,7 @@ fn run_audio_only_recording(
         cfg.system_volume,
         cfg.mic_volume,
     );
+    audio.set_mic_noise_suppression(cfg.mic_noise_suppression);
     audio.set_recording(true);
 
     let mut m4a_enc = None;
@@ -1143,17 +1226,13 @@ fn run_audio_only_recording(
         AudioOnlyFormat::M4a => {
             let enc = Mp4Encoder::create_audio_only_m4a(output_path, cfg.audio_bitrate_kbps)
                 .map_err(|e| format!("Ошибка инициализации AAC: {}", e))?;
-            if let Ok(mut lbl) = metrics.encoder_label.lock() {
-                *lbl = enc.encoder_label.clone();
-            }
+            metrics.set_encoder_label(enc.encoder_label.clone());
             m4a_enc = Some(enc);
         }
         AudioOnlyFormat::Wav => {
             let wav = WavWriter::create(output_path)
                 .map_err(|e| format!("Ошибка создания WAV: {}", e))?;
-            if let Ok(mut lbl) = metrics.encoder_label.lock() {
-                *lbl = "PCM WAV 48kHz 16-bit".to_string();
-            }
+            metrics.set_encoder_label("PCM WAV 48kHz 16-bit".to_string());
             wav_enc = Some(wav);
         }
     }
@@ -1192,7 +1271,7 @@ fn run_audio_only_recording(
         }
 
         audio.mix_chunk_20ms(&mut chunk);
-        if let Some(ref enc) = m4a_enc {
+        if let Some(ref mut enc) = m4a_enc {
             let _ = enc.write_pcm_audio(&chunk, target_hns, chunk_dur_hns);
         }
         if let Some(ref mut wav) = wav_enc {
@@ -1300,23 +1379,7 @@ fn run_video_recording(
 
     metrics.video_width.store(out_w, Ordering::Release);
     metrics.video_height.store(out_h, Ordering::Release);
-    if let Ok(mut lbl) = metrics.encoder_label.lock() {
-        *lbl = encoder.encoder_label.clone();
-    }
-
-    // Кольцо NV12
-    let nv12_ring: Vec<ID3D11Texture2D> = if encoder.input_path == VideoInputPath::GpuNv12 {
-        let mut ring = Vec::with_capacity(4);
-        for _ in 0..4 {
-            ring.push(
-                d3d.create_nv12_texture(out_w, out_h)
-                    .map_err(|e| format!("Ошибка NV12 текстуры: {}", e))?,
-            );
-        }
-        ring
-    } else {
-        Vec::new()
-    };
+    metrics.set_encoder_label(encoder.encoder_label.clone());
 
     let cpu_scaled_tex = if encoder.input_path == VideoInputPath::CpuRgb32 {
         Some(
@@ -1339,7 +1402,9 @@ fn run_video_recording(
 
     let mut prev_conv: Option<GpuVideoConverter> = None;
     let mut prev_scaled: Option<ID3D11Texture2D> = None;
-    let mut prev_stage: Option<ID3D11Texture2D> = None;
+    let mut prev_stages: [Option<ID3D11Texture2D>; 2] = [None, None];
+    let mut prev_stage_idx: usize = 0;
+    let mut prev_stage_primed: bool = false;
     let mut prev_rgba: Vec<u8> = Vec::new();
     let mut prev_dims = (0u32, 0u32);
     let mut last_preview_time = Instant::now();
@@ -1371,6 +1436,11 @@ fn run_video_recording(
     let mut audio_pcm = [0i16; CHUNK_SAMPLES_20MS];
     let mut fps_window_start = Instant::now();
     let mut fps_window_frames: u64 = 0;
+    let mut last_window_drops: u64 = 0;
+    let mut recent_drop = false;
+    let mut last_encoded_seq: u64 = 0;
+    let mut has_encoded_frame = false;
+    let mut last_nv12_slot: Option<usize> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         if let Some(ref eng) = audio_engine {
@@ -1411,16 +1481,23 @@ fn run_video_recording(
             audio_chunk_idx += 1;
         }
 
-        let target_video_hns = (frame_idx as i64) * frame_dur_hns;
+        let target_video_hns = ((frame_idx as i128) * 10_000_000 / (fps as i128)) as i64;
+        let next_video_hns = (((frame_idx + 1) as i128) * 10_000_000 / (fps as i128)) as i64;
+        let exact_dur_hns = (next_video_hns - target_video_hns).max(1);
         if now_hns < target_video_hns {
             let sleep_hns = (target_video_hns - now_hns).min(200_000);
-            timer.sleep_hns(sleep_hns);
+            if sleep_hns > 5_000 {
+                timer.sleep_hns(sleep_hns - 5_000);
+            }
+            while clock.elapsed_hns() < target_video_hns && !stop_flag.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
             continue;
         }
 
         // Сброс рассинхрона
         if now_hns - target_video_hns > frame_dur_hns * 3 {
-            let expected_idx = (now_hns / frame_dur_hns) as u64;
+            let expected_idx = ((now_hns as i128) * (fps as i128) / 10_000_000) as u64;
             let skipped = expected_idx.saturating_sub(frame_idx);
             if skipped > 0 {
                 metrics.dropped_frames.fetch_add(skipped, Ordering::Relaxed);
@@ -1428,7 +1505,8 @@ fn run_video_recording(
             }
         }
 
-        let pts_hns = (frame_idx as i64) * frame_dur_hns;
+        let pts_hns = ((frame_idx as i128) * 10_000_000 / (fps as i128)) as i64;
+        let cur_seq = capture.sequence();
         if let Some((src_tex, sw, sh)) = capture.latest_texture() {
             if let Some((shot_path, tx)) = screenshot_req.lock().ok().and_then(|mut s| s.take()) {
                 let r = save_bgra_texture_to_png(&d3d, &src_tex, &shot_path)
@@ -1436,50 +1514,89 @@ fn run_video_recording(
                 let _ = tx.send(r);
             }
 
-            let enc_is_nv12 = encoder.input_path == VideoInputPath::GpuNv12;
-            let full_range = cfg.color_range == ColorRange::Full;
-            let need_conv = enc_conv
-                .as_ref()
-                .map(|c| !c.matches(sw, sh, out_w, out_h))
-                .unwrap_or(true);
-            if need_conv {
-                enc_conv =
-                    GpuVideoConverter::new(&d3d, sw, sh, out_w, out_h, enc_is_nv12, full_range)
-                        .ok();
-            }
-
-            let write_ok = match encoder.input_path {
-                VideoInputPath::GpuNv12 => {
-                    let slot = (frame_idx as usize) % nv12_ring.len();
-                    let nv12_tex = &nv12_ring[slot];
-                    if let Some(ref conv) = enc_conv {
-                        if blt_convert(conv, &src_tex, nv12_tex).is_ok() {
-                            encoder
-                                .write_gpu_nv12_frame(nv12_tex, pts_hns, frame_dur_hns)
-                                .is_ok()
+            let static_repeat = has_encoded_frame && cur_seq == last_encoded_seq;
+            let write_ok = if static_repeat {
+                match encoder.input_path {
+                    VideoInputPath::GpuNv12 => {
+                        if let Some(prev_slot) = last_nv12_slot {
+                            if let Some(used_slot) =
+                                encoder.repeat_gpu_nv12_slot(prev_slot, &d3d, pts_hns, exact_dur_hns)
+                            {
+                                last_nv12_slot = Some(used_slot);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
-                    } else {
-                        false
                     }
+                    VideoInputPath::CpuRgb32 => !cpu_bgra_buf.is_empty()
+                        && encoder
+                            .write_cpu_rgb32_frame(&cpu_bgra_buf, pts_hns, exact_dur_hns)
+                            .is_ok(),
                 }
-                VideoInputPath::CpuRgb32 => {
-                    if let (Some(ref conv), Some(ref stex), Some(ref stage)) =
-                        (&enc_conv, &cpu_scaled_tex, &cpu_staging_tex)
-                    {
-                        if blt_convert(conv, &src_tex, stex).is_ok()
-                            && readback_bgra_tight(&d3d, stex, stage, out_w, out_h, &mut cpu_bgra_buf)
-                                .is_ok()
+            } else {
+                let enc_is_nv12 = encoder.input_path == VideoInputPath::GpuNv12;
+                let full_range = cfg.color_range == ColorRange::Full;
+                let need_conv = enc_conv
+                    .as_ref()
+                    .map(|c| !c.matches(sw, sh, out_w, out_h))
+                    .unwrap_or(true);
+                if need_conv {
+                    enc_conv =
+                        GpuVideoConverter::new(&d3d, sw, sh, out_w, out_h, enc_is_nv12, full_range)
+                            .ok();
+                }
+
+                match encoder.input_path {
+                    VideoInputPath::GpuNv12 => {
+                        if let (Some(ref conv), Some((slot, nv12_tex))) =
+                            (&enc_conv, encoder.acquire_nv12_slot(&d3d))
                         {
-                            encoder
-                                .write_cpu_rgb32_frame(&cpu_bgra_buf, pts_hns, frame_dur_hns)
-                                .is_ok()
+                            if blt_convert(conv, &src_tex, &nv12_tex).is_ok()
+                                && encoder
+                                    .write_gpu_nv12_slot(slot, pts_hns, exact_dur_hns)
+                                    .is_ok()
+                            {
+                                last_nv12_slot = Some(slot);
+                                last_encoded_seq = cur_seq;
+                                has_encoded_frame = true;
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         }
-                    } else {
-                        false
+                    }
+                    VideoInputPath::CpuRgb32 => {
+                        if let (Some(ref conv), Some(ref stex), Some(ref stage)) =
+                            (&enc_conv, &cpu_scaled_tex, &cpu_staging_tex)
+                        {
+                            if blt_convert(conv, &src_tex, stex).is_ok()
+                                && readback_bgra_tight(
+                                    &d3d,
+                                    stex,
+                                    stage,
+                                    out_w,
+                                    out_h,
+                                    &mut cpu_bgra_buf,
+                                )
+                                .is_ok()
+                                && encoder
+                                    .write_cpu_rgb32_frame(&cpu_bgra_buf, pts_hns, exact_dur_hns)
+                                    .is_ok()
+                            {
+                                last_encoded_seq = cur_seq;
+                                has_encoded_frame = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                     }
                 }
             };
@@ -1498,14 +1615,53 @@ fn run_video_recording(
                 .preview_active
                 .store(want_live_preview, Ordering::Relaxed);
 
-            if want_live_preview && last_preview_time.elapsed() >= Duration::from_millis(200) {
+            let behind = clock.elapsed_hns() - target_video_hns > frame_dur_hns;
+            let preview_interval = if behind || recent_drop {
+                Duration::from_millis(750)
+            } else {
+                Duration::from_millis(200)
+            };
+
+            if !want_live_preview {
+                if prev_stages[0].is_some()
+                    || prev_stages[1].is_some()
+                    || prev_conv.is_some()
+                    || prev_rgba.capacity() > 0
+                {
+                    drop(prev_conv.take());
+                    drop(prev_scaled.take());
+                    drop(prev_stages[0].take());
+                    drop(prev_stages[1].take());
+                    prev_stage_idx = 0;
+                    prev_stage_primed = false;
+                    prev_dims = (0, 0);
+                    prev_rgba.clear();
+                    prev_rgba.shrink_to_fit();
+                    if let Ok(mut store) = preview_store.lock() {
+                        store.clear_and_shrink();
+                    }
+                }
+            } else if last_preview_time.elapsed() >= preview_interval {
                 last_preview_time = Instant::now();
                 let (pw, ph) = compute_preview_size(sw, sh);
-                if prev_dims != (pw, ph) || prev_stage.is_none() {
+                if prev_dims != (pw, ph) || prev_stages[0].is_none() || prev_stages[1].is_none() {
                     prev_dims = (pw, ph);
+                    drop(prev_conv.take());
+                    drop(prev_scaled.take());
+                    drop(prev_stages[0].take());
+                    drop(prev_stages[1].take());
+                    prev_stage_idx = 0;
+                    prev_stage_primed = false;
+                    if prev_rgba.capacity() > (pw as usize * ph as usize * 4).saturating_mul(2) {
+                        prev_rgba.clear();
+                        prev_rgba.shrink_to_fit();
+                    }
                     prev_conv = GpuVideoConverter::new(&d3d, sw, sh, pw, ph, false, true).ok();
                     prev_scaled = d3d.create_bgra_texture(pw, ph).ok();
-                    prev_stage = d3d
+                    prev_stages[0] = d3d
+                        .create_staging_texture(pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM)
+                        .ok();
+                    prev_stages[1] = d3d
                         .create_staging_texture(pw, ph, DXGI_FORMAT_B8G8R8A8_UNORM)
                         .ok();
                 } else if let Some(ref c) = prev_conv {
@@ -1513,21 +1669,29 @@ fn run_video_recording(
                         prev_conv = GpuVideoConverter::new(&d3d, sw, sh, pw, ph, false, true).ok();
                     }
                 }
-                if let (Some(ref c), Some(ref stex), Some(ref stage)) =
-                    (&prev_conv, &prev_scaled, &prev_stage)
-                {
-                    if blt_convert(c, &src_tex, stex).is_ok()
-                        && readback_bgra_to_rgba(&d3d, stex, stage, pw, ph, &mut prev_rgba).is_ok()
-                    {
-                        metrics.preview_width.store(pw, Ordering::Relaxed);
-                        metrics.preview_height.store(ph, Ordering::Relaxed);
-                        let notify = preview_store
-                            .lock()
-                            .ok()
-                            .and_then(|mut s| s.update(pw, ph, &prev_rgba));
-                        if let Some((cb, ctx)) = notify {
-                            cb(ctx as *mut c_void);
+                if let (Some(ref c), Some(ref stex), Some(ref cur_stage), Some(ref prev_stage)) = (
+                    &prev_conv,
+                    &prev_scaled,
+                    &prev_stages[prev_stage_idx],
+                    &prev_stages[1 - prev_stage_idx],
+                ) {
+                    if blt_convert(c, &src_tex, stex).is_ok() {
+                        copy_to_staging(&d3d, stex, cur_stage);
+                        if prev_stage_primed
+                            && try_readback_staging_to_rgba(&d3d, prev_stage, pw, ph, &mut prev_rgba)
+                        {
+                            metrics.preview_width.store(pw, Ordering::Relaxed);
+                            metrics.preview_height.store(ph, Ordering::Relaxed);
+                            let notify = preview_store
+                                .lock()
+                                .ok()
+                                .and_then(|mut s| s.update(pw, ph, &prev_rgba));
+                            if let Some((cb, ctx)) = notify {
+                                cb(ctx as *mut c_void);
+                            }
                         }
+                        prev_stage_primed = true;
+                        prev_stage_idx = 1 - prev_stage_idx;
                     }
                 }
             }
@@ -1544,6 +1708,9 @@ fn run_video_recording(
             metrics
                 .current_fps_bits
                 .store(measured.to_bits(), Ordering::Relaxed);
+            let cur_drops = metrics.dropped_frames.load(Ordering::Relaxed);
+            recent_drop = cur_drops > last_window_drops;
+            last_window_drops = cur_drops;
             fps_window_start = Instant::now();
             fps_window_frames = 0;
         }

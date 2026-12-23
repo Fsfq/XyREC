@@ -12,7 +12,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
@@ -222,8 +223,14 @@ pub struct GpuVideoConverter {
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-    cached_in_view: std::cell::RefCell<Option<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>>,
+    cached_in_views: std::cell::RefCell<Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>>,
     cached_out_view: std::cell::RefCell<Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
+}
+
+impl Drop for GpuVideoConverter {
+    fn drop(&mut self) {
+        self.clear_cached_views();
+    }
 }
 
 impl GpuVideoConverter {
@@ -308,8 +315,8 @@ impl GpuVideoConverter {
                 src_h,
                 dst_w,
                 dst_h,
-                cached_in_view: std::cell::RefCell::new(None),
-                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(8)),
+                cached_in_views: std::cell::RefCell::new(Vec::with_capacity(2)),
+                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(4)),
             })
         }
     }
@@ -385,14 +392,24 @@ impl GpuVideoConverter {
                 src_h,
                 dst_w,
                 dst_h,
-                cached_in_view: std::cell::RefCell::new(None),
-                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(8)),
+                cached_in_views: std::cell::RefCell::new(Vec::with_capacity(2)),
+                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(4)),
             })
         }
     }
 
     pub fn matches(&self, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
         self.src_w == src_w && self.src_h == src_h && self.dst_w == dst_w && self.dst_h == dst_h
+    }
+
+    pub fn clear_cached_views(&self) {
+        let mut in_v = self.cached_in_views.borrow_mut();
+        in_v.clear();
+        in_v.shrink_to_fit();
+        drop(in_v);
+        let mut out_v = self.cached_out_view.borrow_mut();
+        out_v.clear();
+        out_v.shrink_to_fit();
     }
 }
 
@@ -404,36 +421,15 @@ pub fn blt_convert(
     unsafe {
         let src_ptr = windows::core::Interface::as_raw(src_texture) as usize;
         let in_view = {
-            let mut cache = conv.cached_in_view.borrow_mut();
-            if let Some((ptr, _, view)) = cache.as_ref() {
-                if *ptr == src_ptr {
-                    view.clone()
-                } else {
-                    *cache = None;
-                    drop(cache);
-                    let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                        FourCC: 0,
-                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                        Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                            Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                                MipSlice: 0,
-                                ArraySlice: 0,
-                            },
-                        },
-                    };
-                    let mut v: Option<ID3D11VideoProcessorInputView> = None;
-                    conv.video_device.CreateVideoProcessorInputView(
-                        src_texture,
-                        &conv.enumerator,
-                        &in_desc,
-                        Some(&mut v),
-                    )?;
-                    let v = v.ok_or_else(windows::core::Error::from_thread)?;
-                    *conv.cached_in_view.borrow_mut() = Some((src_ptr, src_texture.clone(), v.clone()));
-                    v
-                }
+            let found = conv
+                .cached_in_views
+                .borrow()
+                .iter()
+                .find(|(ptr, _, _)| *ptr == src_ptr)
+                .map(|(_, _, v)| v.clone());
+            if let Some(view) = found {
+                view
             } else {
-                drop(cache);
                 let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                     FourCC: 0,
                     ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -452,7 +448,11 @@ pub fn blt_convert(
                     Some(&mut v),
                 )?;
                 let v = v.ok_or_else(windows::core::Error::from_thread)?;
-                *conv.cached_in_view.borrow_mut() = Some((src_ptr, src_texture.clone(), v.clone()));
+                let mut cache = conv.cached_in_views.borrow_mut();
+                if cache.len() >= 2 {
+                    cache.remove(0);
+                }
+                cache.push((src_ptr, src_texture.clone(), v.clone()));
                 v
             }
         };
@@ -485,8 +485,8 @@ pub fn blt_convert(
                 )?;
                 let v = v.ok_or_else(windows::core::Error::from_thread)?;
                 let mut cache = conv.cached_out_view.borrow_mut();
-                if cache.len() >= 8 {
-                    cache.clear();
+                if cache.len() >= 4 {
+                    cache.remove(0);
                 }
                 cache.push((dst_ptr, dst_texture.clone(), v.clone()));
                 v
@@ -535,6 +535,9 @@ pub fn readback_bgra_to_rgba(
         if out_rgba.len() != total {
             out_rgba.resize(total, 255);
         }
+        if out_rgba.capacity() > total.saturating_mul(2) {
+            out_rgba.shrink_to_fit();
+        }
 
         let src_base = mapped.pData as *const u8;
         let pitch = mapped.RowPitch as usize;
@@ -542,15 +545,79 @@ pub fn readback_bgra_to_rgba(
             let src_row = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
             let dst_row = &mut out_rgba[y * row_bytes..(y + 1) * row_bytes];
             for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
+                let p = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+                let swapped = (p & 0x0000_FF00)
+                    | ((p & 0x00FF_0000) >> 16)
+                    | ((p & 0x0000_00FF) << 16)
+                    | 0xFF00_0000;
+                d.copy_from_slice(&swapped.to_ne_bytes());
             }
         }
 
         d3d.context.Unmap(staging, 0);
         Ok(())
+    }
+}
+
+pub fn copy_to_staging(
+    d3d: &D3dContext,
+    src_bgra: &ID3D11Texture2D,
+    staging: &ID3D11Texture2D,
+) {
+    unsafe {
+        d3d.context.CopyResource(staging, src_bgra);
+    }
+}
+
+pub fn try_readback_staging_to_rgba(
+    d3d: &D3dContext,
+    staging: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    out_rgba: &mut Vec<u8>,
+) -> bool {
+    unsafe {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if d3d
+            .context
+            .Map(
+                staging,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            )
+            .is_err()
+        {
+            return false;
+        }
+
+        let row_bytes = (width as usize) * 4;
+        let total = row_bytes * (height as usize);
+        if out_rgba.len() != total {
+            out_rgba.resize(total, 255);
+        }
+        if out_rgba.capacity() > total.saturating_mul(2) {
+            out_rgba.shrink_to_fit();
+        }
+
+        let src_base = mapped.pData as *const u8;
+        let pitch = mapped.RowPitch as usize;
+        for y in 0..(height as usize) {
+            let src_row = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
+            let dst_row = &mut out_rgba[y * row_bytes..(y + 1) * row_bytes];
+            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let p = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+                let swapped = (p & 0x0000_FF00)
+                    | ((p & 0x00FF_0000) >> 16)
+                    | ((p & 0x0000_00FF) << 16)
+                    | 0xFF00_0000;
+                d.copy_from_slice(&swapped.to_ne_bytes());
+            }
+        }
+
+        d3d.context.Unmap(staging, 0);
+        true
     }
 }
 
@@ -572,6 +639,9 @@ pub fn readback_bgra_tight(
         let total = row_bytes * (height as usize);
         if out_bgra.len() != total {
             out_bgra.resize(total, 0);
+        }
+        if out_bgra.capacity() > total.saturating_mul(2) {
+            out_bgra.shrink_to_fit();
         }
 
         let src_base = mapped.pData as *const u8;

@@ -16,9 +16,9 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <objidl.h>
-#include <gdiplus.h>
 #include <shellapi.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -42,6 +42,13 @@
 #endif
 #ifndef DWMWCP_ROUND
 #define DWMWCP_ROUND 2
+#endif
+
+#ifndef PROCESS_POWER_THROTTLING_CURRENT_VERSION
+#define PROCESS_POWER_THROTTLING_CURRENT_VERSION 1
+#endif
+#ifndef PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+#define PROCESS_POWER_THROTTLING_EXECUTION_SPEED 0x1
 #endif
 
 using PreviewNotifyFn = void (*)(void* user_data);
@@ -112,9 +119,10 @@ struct RecxApi {
 
 struct PreviewTextureBridge {
   RecxApi* api = nullptr;
-  FlutterDesktopTextureRegistrarRef registrar = nullptr;
-  int64_t texture_id = -1;
+  std::atomic<FlutterDesktopTextureRegistrarRef> registrar{nullptr};
+  std::atomic<int64_t> texture_id{-1};
   std::mutex mutex;
+  std::atomic<bool> active{true};
   std::vector<uint8_t> pixel_buf;
   FlutterDesktopPixelBuffer descriptor{};
 };
@@ -125,6 +133,9 @@ static const FlutterDesktopPixelBuffer* CopyPreviewPixelBuffer(
     void* user_data) {
   auto* bridge = static_cast<PreviewTextureBridge*>(user_data);
   if (!bridge || !bridge->api || !bridge->api->copy_preview) {
+    return nullptr;
+  }
+  if (!bridge->active.load(std::memory_order_relaxed)) {
     return nullptr;
   }
   std::lock_guard<std::mutex> lock(bridge->mutex);
@@ -161,14 +172,10 @@ static const FlutterDesktopPixelBuffer* CopyPreviewPixelBuffer(
 
 static void OnRustPreviewFrameReady(void* user_data) {
   auto* bridge = static_cast<PreviewTextureBridge*>(user_data);
-  if (!bridge) return;
-  FlutterDesktopTextureRegistrarRef reg = nullptr;
-  int64_t tid = -1;
-  {
-    std::lock_guard<std::mutex> lk(bridge->mutex);
-    reg = bridge->registrar;
-    tid = bridge->texture_id;
-  }
+  if (!bridge || !bridge->active.load(std::memory_order_relaxed)) return;
+  FlutterDesktopTextureRegistrarRef reg =
+      bridge->registrar.load(std::memory_order_acquire);
+  int64_t tid = bridge->texture_id.load(std::memory_order_acquire);
   if (reg && tid >= 0) {
     FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(reg, tid);
   }
@@ -192,6 +199,55 @@ struct AppState {
 };
 
 static AppState* g_app = nullptr;
+
+static void ShrinkPreviewBuffer(AppState* app) {
+  if (!app) return;
+  std::lock_guard<std::mutex> lock(app->preview.mutex);
+  if (app->preview.pixel_buf.capacity() > 0) {
+    std::vector<uint8_t>().swap(app->preview.pixel_buf);
+  }
+  app->preview.descriptor = {};
+}
+
+static bool IsRecordingActive() {
+  if (!g_app || !g_app->rust.get_telemetry_json) return false;
+  char* raw = g_app->rust.get_telemetry_json();
+  if (!raw) return false;
+  bool rec = (std::strstr(raw, "\"state\":\"recording\"") != nullptr ||
+              std::strstr(raw, "\"state\": \"recording\"") != nullptr ||
+              std::strstr(raw, "\"state\":\"paused\"") != nullptr ||
+              std::strstr(raw, "\"state\": \"paused\"") != nullptr);
+  if (g_app->rust.free_string) g_app->rust.free_string(raw);
+  return rec;
+}
+
+static void SetEcoQoS(bool enable_throttling) {
+  struct RecxPowerThrottlingState {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+  };
+  using FnSetProcessInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+  static FnSetProcessInfo fn = []() -> FnSetProcessInfo {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    return k32 ? reinterpret_cast<FnSetProcessInfo>(
+                     GetProcAddress(k32, "SetProcessInformation"))
+               : nullptr;
+  }();
+  if (!fn) return;
+  RecxPowerThrottlingState state{};
+  state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+  state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+  state.StateMask = enable_throttling ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+  // ProcessPowerThrottling == 4
+  fn(GetCurrentProcess(), 4, &state, sizeof(state));
+}
+
+static void TrimWorkingSet() {
+  if (IsRecordingActive()) return;
+  SetProcessWorkingSetSize(
+      GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+}
 
 static std::wstring GetExeDir() {
   wchar_t buf[MAX_PATH];
@@ -249,6 +305,7 @@ static void OnNextFrameCallback(void* user_data) {
     app->first_frame_shown = true;
     ShowWindow(app->hwnd, SW_SHOW);
     UpdateWindow(app->hwnd);
+    TrimWorkingSet();
   }
 }
 
@@ -272,6 +329,25 @@ static void EnsureTrayIcon(HWND hwnd, HINSTANCE hInstance) {
   }
 }
 
+static void RefreshTrayIconForDpi(HWND hwnd, UINT dpi) {
+  if (!g_app || !g_app->tray_added || dpi == 0) return;
+  int cx = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+  int cy = GetSystemMetricsForDpi(SM_CYSMICON, dpi);
+  HICON new_icon = static_cast<HICON>(LoadImageW(
+      g_app->hinstance, MAKEINTRESOURCEW(1), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR));
+  if (!new_icon) return;
+  NOTIFYICONDATAW nid = g_app->tray_icon;
+  nid.hWnd = hwnd;
+  nid.uFlags = NIF_ICON;
+  nid.hIcon = new_icon;
+  if (Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+    if (g_app->tray_icon.hIcon) DestroyIcon(g_app->tray_icon.hIcon);
+    g_app->tray_icon.hIcon = new_icon;
+  } else {
+    DestroyIcon(new_icon);
+  }
+}
+
 static void RemoveTrayIcon() {
   if (g_app && g_app->tray_added) {
     Shell_NotifyIconW(NIM_DELETE, &g_app->tray_icon);
@@ -286,6 +362,7 @@ static void RemoveTrayIcon() {
 static void SyncWindowVisible(bool visible) {
   if (!g_app || g_app->window_visible == visible) return;
   g_app->window_visible = visible;
+  g_app->preview.active.store(visible && !g_app->mini_mode, std::memory_order_relaxed);
   if (g_app->rust.set_window_visible) {
     g_app->rust.set_window_visible(visible ? 1 : 0);
   }
@@ -324,11 +401,13 @@ static void SetMiniMode(HWND hwnd, bool enable) {
 
   if (enable) {
     g_app->mini_mode = true;
+    g_app->preview.active.store(false, std::memory_order_relaxed);
     if (g_app->rust.set_mini_mode) g_app->rust.set_mini_mode(1);
 
     ShowWindow(hwnd, SW_HIDE);
     SyncWindowVisible(false);
-    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    ShrinkPreviewBuffer(g_app);
+    TrimWorkingSet();
 
     xyrec_minidock::NativeMiniDockApi dock_api{
         g_app->rust.start_recording,
@@ -345,6 +424,7 @@ static void SetMiniMode(HWND hwnd, bool enable) {
     xyrec_minidock::HideNativeMiniDock();
 
     RestoreAndShowWindow(hwnd);
+    g_app->preview.active.store(g_app->window_visible, std::memory_order_relaxed);
     if (g_app->rust.set_host_hwnd) {
       g_app->rust.set_host_hwnd(reinterpret_cast<int64_t>(hwnd));
     }
@@ -467,6 +547,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (to_tray) {
         ShowWindow(hwnd, SW_HIDE);
         SyncWindowVisible(false);
+        ShrinkPreviewBuffer(g_app);
+        TrimWorkingSet();
         return 0;
       }
       ShowWindow(hwnd, SW_HIDE);
@@ -476,17 +558,43 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_SIZE: {
-      SyncWindowVisible(wp != SIZE_MINIMIZED);
+      bool minimized = (wp == SIZE_MINIMIZED);
+      SyncWindowVisible(!minimized);
+      if (minimized) {
+        ShrinkPreviewBuffer(g_app);
+        TrimWorkingSet();
+        SetEcoQoS(!IsRecordingActive());
+      } else {
+        SetEcoQoS(false);
+      }
       if (g_app && g_app->flutter_hwnd) {
         RECT rc{};
         GetClientRect(hwnd, &rc);
-        MoveWindow(
+        SetWindowPos(
             g_app->flutter_hwnd,
+            nullptr,
             0,
             0,
             rc.right - rc.left,
             rc.bottom - rc.top,
-            TRUE);
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+      }
+      return 0;
+    }
+
+    case WM_DPICHANGED: {
+      UINT new_dpi = HIWORD(wp);
+      RefreshTrayIconForDpi(hwnd, new_dpi);
+      auto* suggested = reinterpret_cast<const RECT*>(lp);
+      if (suggested) {
+        SetWindowPos(
+            hwnd,
+            nullptr,
+            suggested->left,
+            suggested->top,
+            suggested->right - suggested->left,
+            suggested->bottom - suggested->top,
+            SWP_NOZORDER | SWP_NOACTIVATE);
       }
       return 0;
     }
@@ -494,6 +602,17 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE: {
       if (g_app && g_app->flutter_hwnd && LOWORD(wp) != WA_INACTIVE) {
         SetFocus(g_app->flutter_hwnd);
+      }
+      break;
+    }
+
+    case WM_ACTIVATEAPP: {
+      if (wp == FALSE) {
+        bool rec = IsRecordingActive();
+        SetEcoQoS(!rec);
+        if (!rec) TrimWorkingSet();
+      } else {
+        SetEcoQoS(false);
       }
       break;
     }
@@ -517,13 +636,19 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           g_app->rust.shutdown();
         }
         {
+          FlutterDesktopTextureRegistrarRef reg =
+              g_app->preview.registrar.exchange(nullptr, std::memory_order_acq_rel);
+          int64_t tid =
+              g_app->preview.texture_id.exchange(-1, std::memory_order_acq_rel);
           std::lock_guard<std::mutex> lk(g_app->preview.mutex);
-          if (g_app->preview.registrar && g_app->preview.texture_id >= 0) {
+          if (reg && tid >= 0) {
             FlutterDesktopTextureRegistrarUnregisterExternalTexture(
-                g_app->preview.registrar, g_app->preview.texture_id, nullptr, nullptr);
+                reg, tid, nullptr, nullptr);
           }
-          g_app->preview.registrar = nullptr;
-          g_app->preview.texture_id = -1;
+          if (g_app->preview.pixel_buf.capacity() > 0) {
+            std::vector<uint8_t>().swap(g_app->preview.pixel_buf);
+          }
+          g_app->preview.descriptor = {};
         }
         if (g_app->controller) {
           FlutterDesktopViewControllerDestroy(g_app->controller);
@@ -564,10 +689,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-  Gdiplus::GdiplusStartupInput gdi_in;
-  ULONG_PTR gdi_token = 0;
-  Gdiplus::GdiplusStartup(&gdi_token, &gdi_in, nullptr);
-
   AppState app{};
   app.hinstance = hInstance;
   app.taskbar_created_msg = RegisterWindowMessageW(L"TaskbarCreated");
@@ -577,7 +698,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     RemoveTrayIcon();
     if (app.rust.shutdown) app.rust.shutdown();
     if (app.rust.dll) FreeLibrary(app.rust.dll);
-    Gdiplus::GdiplusShutdown(gdi_token);
     CoUninitialize();
     if (instance_mutex) CloseHandle(instance_mutex);
     return code;
@@ -591,17 +711,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   app.rust.init();
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
-  wc.style = CS_HREDRAW | CS_VREDRAW;
+  wc.style = 0;
   wc.lpfnWndProc = MainWndProc;
   wc.hInstance = hInstance;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   wc.hIcon = static_cast<HICON>(LoadImageW(
       hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
-      GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+      GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
   wc.hIconSm = static_cast<HICON>(LoadImageW(
       hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
-      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
-  wc.hbrBackground = CreateSolidBrush(RGB(0, 0, 0));
+      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
+  wc.hbrBackground = nullptr;
   wc.lpszClassName = kClassName;
   RegisterClassExW(&wc);
 
@@ -693,19 +813,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
       FlutterDesktopEngineGetTextureRegistrar(running_engine);
   if (tex_reg) {
     app.preview.api = &app.rust;
-    app.preview.registrar = tex_reg;
+    app.preview.registrar.store(tex_reg, std::memory_order_release);
 
     FlutterDesktopTextureInfo tex_info{};
     tex_info.type = kFlutterDesktopPixelBufferTexture;
     tex_info.pixel_buffer_config.callback = CopyPreviewPixelBuffer;
     tex_info.pixel_buffer_config.user_data = &app.preview;
 
-    app.preview.texture_id =
+    int64_t tid =
         FlutterDesktopTextureRegistrarRegisterExternalTexture(tex_reg, &tex_info);
-    app.rust.set_texture_id(app.preview.texture_id);
+    app.preview.texture_id.store(tid, std::memory_order_release);
+    app.rust.set_texture_id(tid);
     app.rust.set_preview_cb(OnRustPreviewFrameReady, &app.preview);
     FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
-        tex_reg, app.preview.texture_id);
+        tex_reg, tid);
   }
 
   FlutterDesktopViewRef view = FlutterDesktopViewControllerGetView(app.controller);
@@ -727,7 +848,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     DispatchMessageW(&msg);
   }
 
-  Gdiplus::GdiplusShutdown(gdi_token);
   CoUninitialize();
   if (instance_mutex) CloseHandle(instance_mutex);
   return static_cast<int>(msg.wParam);

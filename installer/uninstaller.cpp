@@ -1,6 +1,7 @@
 #include "setup_ui.h"
 
 #include <atomic>
+#include <mutex>
 #include <thread>
 
 using namespace xyrec_setup;
@@ -32,6 +33,7 @@ struct UninstallerState {
 
   std::wstring self_exe;
   std::wstring install_dir;
+  std::wstring installed_version;
   bool chk_delete_settings = false;
   bool removed_ok = false;
 
@@ -41,10 +43,37 @@ struct UninstallerState {
 
   float visual_progress = 0.0f;
   std::atomic<float> target_progress{0.0f};
+  std::mutex status_mtx;
+  std::wstring status_text = L"Подготовка удаления...";
   std::thread worker;
 };
 
 UninstallerState* g_state = nullptr;
+
+std::wstring ReadRegSz(HKEY root, const wchar_t* subkey, const wchar_t* value_name) {
+  HKEY hk = nullptr;
+  if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hk) != ERROR_SUCCESS) return L"";
+  wchar_t buf[MAX_PATH * 2]{};
+  DWORD size = sizeof(buf);
+  DWORD type = 0;
+  std::wstring out;
+  if (RegQueryValueExW(hk, value_name, nullptr, &type, reinterpret_cast<BYTE*>(buf), &size) ==
+          ERROR_SUCCESS &&
+      (type == REG_SZ || type == REG_EXPAND_SZ)) {
+    out = buf;
+  }
+  RegCloseKey(hk);
+  return out;
+}
+
+void SetStatus(const wchar_t* text, float progress) {
+  if (!g_state) return;
+  {
+    std::lock_guard<std::mutex> lk(g_state->status_mtx);
+    g_state->status_text = text;
+  }
+  g_state->target_progress.store(progress, std::memory_order_release);
+}
 
 float S(float logical) {
   return logical * (static_cast<float>(g_state ? g_state->dpi : 96) / 96.0f);
@@ -66,9 +95,10 @@ void RunUninstallWorker() {
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   if (!g_state) return;
 
-  g_state->target_progress.store(0.2f, std::memory_order_release);
+  SetStatus(L"Завершение запущенных процессов XyREC...", 0.18f);
   KillRunningProcess(L"xyrec.exe");
 
+  SetStatus(L"Удаление ярлыков...", 0.35f);
   std::wstring desktop = GetKnownFolder(FOLDERID_Desktop);
   if (!desktop.empty()) {
     DeleteFileW((desktop + L"\\XyREC.lnk").c_str());
@@ -80,11 +110,12 @@ void RunUninstallWorker() {
     RemoveDirectoryW(sm_dir.c_str());
   }
 
-  g_state->target_progress.store(0.45f, std::memory_order_release);
+  SetStatus(L"Очистка реестра Windows...", 0.55f);
   DeleteRegVal(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", L"XyREC");
   DeleteRegKeyTree(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XyREC");
 
   if (g_state->chk_delete_settings) {
+    SetStatus(L"Удаление пользовательских настроек...", 0.70f);
     std::wstring local_app = GetKnownFolder(FOLDERID_LocalAppData);
     if (!local_app.empty()) {
       std::wstring cfg_dir = local_app + L"\\XyREC";
@@ -93,7 +124,7 @@ void RunUninstallWorker() {
     }
   }
 
-  g_state->target_progress.store(0.85f, std::memory_order_release);
+  SetStatus(L"Удаление файлов приложения...", 0.88f);
   std::wstring self_lower = g_state->self_exe;
   std::transform(self_lower.begin(), self_lower.end(), self_lower.begin(), ::towlower);
   if (!g_state->install_dir.empty()) {
@@ -101,7 +132,7 @@ void RunUninstallWorker() {
   }
 
   g_state->removed_ok = true;
-  g_state->target_progress.store(1.0f, std::memory_order_release);
+  SetStatus(L"Готово", 1.0f);
   Sleep(200);
   PostMessageW(g_state->hwnd, WM_APP_DONE, 1, 0);
   CoUninitialize();
@@ -158,11 +189,11 @@ void BuildHits(RECT rc) {
 
   if (g_state->page == kPageConfirm) {
     g_state->hits.push_back(preserve(
-        {kHitChkDeleteSettings, Gdiplus::RectF(pad, S(170), w - pad * 2, S(38))}));
+        {kHitChkDeleteSettings, Gdiplus::RectF(pad, S(186), w - pad * 2, S(38))}));
     float pri_w = S(124);
     float sec_w = S(96);
     g_state->hits.push_back(preserve({kHitPrimary, Gdiplus::RectF(w - pad - pri_w, btn_y, pri_w, btn_h)}));
-    g_state->hits.push_back(preserve({kHitCancel, Gdiplus::RectF(w - pad - pri_w - S(10) - sec_w, btn_y, sec_w, btn_h)}));
+    g_state->hits.push_back(preserve({kHitCancel, Gdiplus::RectF(w - pad - pri_w - S(3) - sec_w, btn_y, sec_w, btn_h)}));
   } else if (g_state->page == kPageDone) {
     float pri_w = S(124);
     g_state->hits.push_back(preserve({kHitPrimary, Gdiplus::RectF(w - pad - pri_w, btn_y, pri_w, btn_h)}));
@@ -175,6 +206,56 @@ const HitRect* FindHit(int id) {
     if (h.id == id) return &h;
   }
   return nullptr;
+}
+
+void BuildAsymRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float rl, float rr) {
+  float dl = std::max(0.5f, rl * 2.0f);
+  float dr = std::max(0.5f, rr * 2.0f);
+  path.Reset();
+  path.AddArc(r.X, r.Y, dl, dl, 180, 90);
+  path.AddArc(r.X + r.Width - dr, r.Y, dr, dr, 270, 90);
+  path.AddArc(r.X + r.Width - dr, r.Y + r.Height - dr, dr, dr, 0, 90);
+  path.AddArc(r.X, r.Y + r.Height - dl, dl, dl, 90, 90);
+  path.CloseFigure();
+}
+
+void DrawConnectedButton(
+    Gdiplus::Graphics& g,
+    const Gdiplus::FontFamily& fam,
+    const HitRect& hr,
+    const wchar_t* text,
+    bool danger,
+    float rl,
+    float rr,
+    float font_px) {
+  Gdiplus::GraphicsPath gp;
+  BuildAsymRoundRect(gp, hr.rect, rl, rr);
+  if (danger) {
+    int r_col = hr.pressed ? 210 : static_cast<int>(255 - 20 * hr.hover_t);
+    int g_col = hr.pressed ? 34 : static_cast<int>(45 + 12 * hr.hover_t);
+    int b_col = hr.pressed ? 34 : static_cast<int>(45 + 12 * hr.hover_t);
+    Gdiplus::SolidBrush bg(Gdiplus::Color(255, r_col, g_col, b_col));
+    g.FillPath(&bg, &gp);
+    Gdiplus::SolidBrush fg(Gdiplus::Color(255, 255, 255, 255));
+    Gdiplus::Font f(&fam, font_px, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat fmt;
+    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    g.DrawString(text, -1, &f, hr.rect, &fmt, &fg);
+  } else {
+    int lum = hr.pressed ? 46 : static_cast<int>(18 + 18 * hr.hover_t);
+    int b_lum = 42 + static_cast<int>(20 * hr.hover_t);
+    Gdiplus::SolidBrush bg(Gdiplus::Color(255, lum, lum, lum));
+    Gdiplus::Pen bd(Gdiplus::Color(255, b_lum, b_lum, b_lum), 1.0f);
+    g.FillPath(&bg, &gp);
+    g.DrawPath(&bd, &gp);
+    Gdiplus::SolidBrush fg(Gdiplus::Color(255, 242, 242, 242));
+    Gdiplus::Font f(&fam, font_px, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat fmt;
+    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    g.DrawString(text, -1, &f, hr.rect, &fmt, &fg);
+  }
 }
 
 void PaintWindow(HWND hwnd) {
@@ -199,7 +280,10 @@ void PaintWindow(HWND hwnd) {
 
   float pad = S(24);
   auto fam = CreateUiFontFamily();
-  DrawWordmark(g, *fam, pad, S(16), S(19), L"Удаление");
+  std::wstring badge = g_state->installed_version.empty()
+                           ? std::wstring(L"Удаление")
+                           : (g_state->installed_version + L" / Удаление");
+  DrawWordmark(g, *fam, pad, S(16), S(19), badge.c_str());
 
   Gdiplus::Pen div_pen(Gdiplus::Color(255, 22, 22, 22), 1.0f);
   g.DrawLine(&div_pen, 1.0f, S(52), static_cast<float>(cw) - 1.0f, S(52));
@@ -223,14 +307,24 @@ void PaintWindow(HWND hwnd) {
 
   if (g_state->page == kPageConfirm) {
     g.DrawString(L"Удалить XyREC?", -1, &title_font,
-                 Gdiplus::PointF(pad, S(72)), &fmt_left, &white_br);
-    std::wstring line = L"Папка: " + g_state->install_dir;
-    g.DrawString(line.c_str(), -1, &sub_font,
-                 Gdiplus::RectF(pad, S(104), cw - pad * 2, S(20)), &fmt_left, &muted_br);
-    g.DrawString(L"Записи в папке «Видео\\XyREC» не будут затронуты.", -1, &sub_font,
-                 Gdiplus::PointF(pad, S(128)), &fmt_left, &muted_br);
+                 Gdiplus::PointF(pad, S(68)), &fmt_left, &white_br);
 
-    g.DrawLine(&div_pen, pad, S(158), static_cast<float>(cw) - pad, S(158));
+    Gdiplus::RectF dir_box(pad, S(100), cw - pad * 2, S(38));
+    FillRoundRect(g, dir_box, S(10), Gdiplus::Color(255, 14, 14, 14));
+    DrawRoundRect(g, dir_box, S(10), Gdiplus::Color(255, 32, 32, 32), 1.0f);
+    Gdiplus::StringFormat fmt_mid;
+    fmt_mid.SetAlignment(Gdiplus::StringAlignmentNear);
+    fmt_mid.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    fmt_mid.SetTrimming(Gdiplus::StringTrimmingEllipsisPath);
+    fmt_mid.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+    g.DrawString(g_state->install_dir.c_str(), -1, &sub_font,
+                 Gdiplus::RectF(dir_box.X + S(12), dir_box.Y, dir_box.Width - S(24), dir_box.Height),
+                 &fmt_mid, &white_br);
+
+    g.DrawString(L"Записи в папке «Видео\\XyREC» не будут затронуты.", -1, &sub_font,
+                 Gdiplus::PointF(pad, S(148)), &fmt_left, &muted_br);
+
+    g.DrawLine(&div_pen, pad, S(176), static_cast<float>(cw) - pad, S(176));
 
     if (const auto* chk = FindHit(kHitChkDeleteSettings)) {
       DrawSwitchRow(g, *fam, *chk, L"Удалить настройки (%LOCALAPPDATA%\\XyREC)",
@@ -241,21 +335,51 @@ void PaintWindow(HWND hwnd) {
     g.DrawLine(&div_pen, 1.0f, foot_y, static_cast<float>(cw) - 1.0f, foot_y);
 
     if (const auto* cancel_btn = FindHit(kHitCancel)) {
-      DrawPillButton(g, *fam, *cancel_btn, L"Отмена", false, S(13));
+      DrawConnectedButton(g, *fam, *cancel_btn, L"Отмена", false, cancel_btn->rect.Height * 0.5f, S(4), S(13));
     }
     if (const auto* rm_btn = FindHit(kHitPrimary)) {
-      DrawPillButton(g, *fam, *rm_btn, L"Удалить", true, S(13));
+      DrawConnectedButton(g, *fam, *rm_btn, L"Удалить", true, S(4), rm_btn->rect.Height * 0.5f, S(13));
     }
   } else if (g_state->page == kPageRemoving) {
-    g.DrawString(L"Удаление XyREC...", -1, &title_font,
-                 Gdiplus::PointF(pad, S(116)), &fmt_left, &white_br);
-    Gdiplus::RectF track(pad, S(156), cw - pad * 2, S(4));
+    g.DrawString(L"Удаление XyREC", -1, &title_font,
+                 Gdiplus::PointF(pad, S(104)), &fmt_left, &white_br);
+    std::wstring st;
+    {
+      std::lock_guard<std::mutex> lk(g_state->status_mtx);
+      st = g_state->status_text;
+    }
+    g.DrawString(st.c_str(), -1, &sub_font,
+                 Gdiplus::RectF(pad, S(136), cw - pad * 2 - S(52), S(20)), &fmt_left, &muted_br);
+
+    Gdiplus::StringFormat fmt_right;
+    fmt_right.SetAlignment(Gdiplus::StringAlignmentFar);
+    fmt_right.SetLineAlignment(Gdiplus::StringAlignmentNear);
+    int pct = static_cast<int>(std::round(g_state->visual_progress * 100.0f));
+    wchar_t pct_str[16]{};
+    swprintf_s(pct_str, L"%d%%", pct);
+    g.DrawString(pct_str, -1, &sub_font,
+                 Gdiplus::RectF(cw - pad - S(48), S(136), S(48), S(20)), &fmt_right, &white_br);
+
+    Gdiplus::RectF track(pad, S(164), cw - pad * 2, S(6));
     DrawProgressTrack(g, track, g_state->visual_progress);
   } else if (g_state->page == kPageDone) {
+    Gdiplus::SolidBrush badge_br(Gdiplus::Color(255, 255, 255, 255));
+    g.FillEllipse(&badge_br, pad, S(86), S(38), S(38));
+    Gdiplus::Pen check_pen(Gdiplus::Color(255, 0, 0, 0), S(2.6f));
+    check_pen.SetStartCap(Gdiplus::LineCapRound);
+    check_pen.SetEndCap(Gdiplus::LineCapRound);
+    check_pen.SetLineJoin(Gdiplus::LineJoinRound);
+    Gdiplus::PointF pts[3] = {
+        Gdiplus::PointF(pad + S(11), S(105)),
+        Gdiplus::PointF(pad + S(17), S(112)),
+        Gdiplus::PointF(pad + S(27), S(99)),
+    };
+    g.DrawLines(&check_pen, pts, 3);
+
     g.DrawString(L"XyREC удалён", -1, &title_font,
-                 Gdiplus::PointF(pad, S(94)), &fmt_left, &white_br);
+                 Gdiplus::PointF(pad + S(52), S(94)), &fmt_left, &white_br);
     g.DrawString(L"Файлы приложения, реестр и ярлыки очищены.", -1, &sub_font,
-                 Gdiplus::PointF(pad, S(128)), &fmt_left, &muted_br);
+                 Gdiplus::PointF(pad, S(142)), &fmt_left, &muted_br);
     float foot_y = static_cast<float>(ch) - S(66);
     g.DrawLine(&div_pen, 1.0f, foot_y, static_cast<float>(cw) - 1.0f, foot_y);
     if (const auto* done_btn = FindHit(kHitPrimary)) {
@@ -379,6 +503,14 @@ LRESULT CALLBACK UninstWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
       break;
     }
 
+    case WM_CAPTURECHANGED:
+      if (g_state) {
+        g_state->captured_hit = kHitNone;
+        for (auto& h : g_state->hits) h.pressed = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+
     case WM_LBUTTONUP: {
       if (!g_state) break;
       float x = static_cast<float>(GET_X_LPARAM(lparam));
@@ -479,6 +611,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   g_state = &state;
   state.self_exe = GetExePath();
   state.install_dir = GetDirName(state.self_exe);
+  state.installed_version = ReadRegSz(
+      HKEY_CURRENT_USER,
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XyREC",
+      L"DisplayVersion");
 
   const wchar_t* kCls = L"XYREC_UNINST_WND";
   WNDCLASSEXW wc{};
@@ -510,7 +646,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   state.dpi = init_dpi;
 
   int win_w = ScaleDpi(460, init_dpi);
-  int win_h = ScaleDpi(308, init_dpi);
+  int win_h = ScaleDpi(324, init_dpi);
   int win_x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - win_w) / 2;
   int win_y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - win_h) / 2;
 

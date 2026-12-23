@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
     eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High, ICodecAPI, IMF2DBuffer,
-    IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSinkWriter,
+    IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
     MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255,
@@ -100,6 +100,44 @@ pub struct Mp4Encoder {
     pub height: u32,
     finalized: bool,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
+    audio_sample_pool: Vec<(IMFSample, IMFMediaBuffer, u32)>,
+    cpu_sample_pool: Vec<(IMFSample, IMFMediaBuffer, u32)>,
+    nv12_sample_pool: Vec<(ID3D11Texture2D, IMFSample, IMFMediaBuffer, u32)>,
+}
+
+#[inline]
+unsafe fn is_sample_exclusively_owned(sample: &IMFSample, buffer: &IMFMediaBuffer) -> bool {
+    let s_raw = sample.as_raw();
+    let s_vtbl = *(s_raw as *const *const windows_core::IUnknown_Vtbl);
+    let s_refs = ((*s_vtbl).AddRef)(s_raw as *mut _);
+    ((*s_vtbl).Release)(s_raw as *mut _);
+    if s_refs != 2 {
+        return false;
+    }
+    let b_raw = buffer.as_raw();
+    let b_vtbl = *(b_raw as *const *const windows_core::IUnknown_Vtbl);
+    let b_refs = ((*b_vtbl).AddRef)(b_raw as *mut _);
+    ((*b_vtbl).Release)(b_raw as *mut _);
+    b_refs == 3
+}
+
+unsafe fn acquire_pooled_sample(
+    pool: &mut Vec<(IMFSample, IMFMediaBuffer, u32)>,
+    max_pool: usize,
+    needed_len: u32,
+) -> windows::core::Result<(IMFSample, IMFMediaBuffer)> {
+    for entry in pool.iter() {
+        if entry.2 >= needed_len && is_sample_exclusively_owned(&entry.0, &entry.1) {
+            return Ok((entry.0.clone(), entry.1.clone()));
+        }
+    }
+    let buffer = MFCreateMemoryBuffer(needed_len)?;
+    let sample = MFCreateSample()?;
+    sample.AddBuffer(&buffer)?;
+    if pool.len() < max_pool {
+        pool.push((sample.clone(), buffer.clone(), needed_len));
+    }
+    Ok((sample, buffer))
 }
 
 unsafe impl Send for Mp4Encoder {}
@@ -327,6 +365,9 @@ impl Mp4Encoder {
                 height,
                 finalized: false,
                 _dxgi_manager: dxgi_manager_keep,
+                audio_sample_pool: Vec::new(),
+                cpu_sample_pool: Vec::new(),
+                nv12_sample_pool: Vec::new(),
             })
         }
     }
@@ -359,6 +400,9 @@ impl Mp4Encoder {
                 height: 0,
                 finalized: false,
                 _dxgi_manager: None,
+                audio_sample_pool: Vec::new(),
+                cpu_sample_pool: Vec::new(),
+                nv12_sample_pool: Vec::new(),
             })
         }
     }
@@ -392,36 +436,89 @@ impl Mp4Encoder {
         Ok(stream_index)
     }
 
-    pub fn write_gpu_nv12_frame(
-        &self,
-        nv12_tex: &ID3D11Texture2D,
+    pub fn acquire_nv12_slot(
+        &mut self,
+        d3d: &D3dContext,
+    ) -> Option<(usize, ID3D11Texture2D)> {
+        unsafe {
+            for (idx, entry) in self.nv12_sample_pool.iter().enumerate() {
+                if is_sample_exclusively_owned(&entry.1, &entry.2) {
+                    return Some((idx, entry.0.clone()));
+                }
+            }
+            if self.nv12_sample_pool.len() < 6 {
+                let tex = d3d.create_nv12_texture(self.width, self.height).ok()?;
+                let buffer: IMFMediaBuffer =
+                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex, 0, false).ok()?;
+                let len = if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
+                    buf2d
+                        .GetContiguousLength()
+                        .unwrap_or(self.width * self.height * 3 / 2)
+                } else {
+                    self.width * self.height * 3 / 2
+                };
+                let sample = MFCreateSample().ok()?;
+                sample.AddBuffer(&buffer).ok()?;
+                let idx = self.nv12_sample_pool.len();
+                let tex_clone = tex.clone();
+                self.nv12_sample_pool.push((tex, sample, buffer, len));
+                return Some((idx, tex_clone));
+            }
+        }
+        None
+    }
+
+    pub fn write_gpu_nv12_slot(
+        &mut self,
+        slot: usize,
         pts_hns: i64,
         duration_hns: i64,
     ) -> windows::core::Result<()> {
         let Some(stream_idx) = self.video_stream else {
             return Ok(());
         };
+        let Some((_, ref sample, ref buffer, len)) = self.nv12_sample_pool.get(slot) else {
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+        };
         unsafe {
-            let buffer: IMFMediaBuffer =
-                MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_tex, 0, false)?;
-            let len = if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
-                buf2d.GetContiguousLength().unwrap_or(self.width * self.height * 3 / 2)
-            } else {
-                self.width * self.height * 3 / 2
-            };
-            buffer.SetCurrentLength(len)?;
-
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
+            buffer.SetCurrentLength(*len)?;
             sample.SetSampleTime(pts_hns)?;
             sample.SetSampleDuration(duration_hns)?;
-            self.writer.WriteSample(stream_idx, &sample)?;
+            self.writer.WriteSample(stream_idx, sample)?;
             Ok(())
         }
     }
 
+    pub fn repeat_gpu_nv12_slot(
+        &mut self,
+        prev_slot: usize,
+        d3d: &D3dContext,
+        pts_hns: i64,
+        duration_hns: i64,
+    ) -> Option<usize> {
+        let is_free = self
+            .nv12_sample_pool
+            .get(prev_slot)
+            .map(|e| unsafe { is_sample_exclusively_owned(&e.1, &e.2) })
+            .unwrap_or(false);
+        if is_free {
+            return self
+                .write_gpu_nv12_slot(prev_slot, pts_hns, duration_hns)
+                .ok()
+                .map(|_| prev_slot);
+        }
+        let prev_tex = self.nv12_sample_pool.get(prev_slot)?.0.clone();
+        let (new_slot, new_tex) = self.acquire_nv12_slot(d3d)?;
+        unsafe {
+            d3d.context.CopyResource(&new_tex, &prev_tex);
+        }
+        self.write_gpu_nv12_slot(new_slot, pts_hns, duration_hns)
+            .ok()
+            .map(|_| new_slot)
+    }
+
     pub fn write_cpu_rgb32_frame(
-        &self,
+        &mut self,
         bgra_bytes: &[u8],
         pts_hns: i64,
         duration_hns: i64,
@@ -429,16 +526,16 @@ impl Mp4Encoder {
         let Some(stream_idx) = self.video_stream else {
             return Ok(());
         };
+        let byte_len = bgra_bytes.len() as u32;
         unsafe {
-            let buffer = MFCreateMemoryBuffer(bgra_bytes.len() as u32)?;
+            let (sample, buffer) =
+                acquire_pooled_sample(&mut self.cpu_sample_pool, 2, byte_len)?;
             let mut dst_ptr = std::ptr::null_mut();
             buffer.Lock(&mut dst_ptr, None, None)?;
             std::ptr::copy_nonoverlapping(bgra_bytes.as_ptr(), dst_ptr, bgra_bytes.len());
             buffer.Unlock()?;
-            buffer.SetCurrentLength(bgra_bytes.len() as u32)?;
+            buffer.SetCurrentLength(byte_len)?;
 
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(pts_hns)?;
             sample.SetSampleDuration(duration_hns)?;
             self.writer.WriteSample(stream_idx, &sample)?;
@@ -447,7 +544,7 @@ impl Mp4Encoder {
     }
 
     pub fn write_pcm_audio(
-        &self,
+        &mut self,
         pcm_i16: &[i16],
         pts_hns: i64,
         duration_hns: i64,
@@ -457,15 +554,14 @@ impl Mp4Encoder {
         };
         let byte_len = pcm_i16.len() * 2;
         unsafe {
-            let buffer = MFCreateMemoryBuffer(byte_len as u32)?;
+            let (sample, buffer) =
+                acquire_pooled_sample(&mut self.audio_sample_pool, 4, byte_len as u32)?;
             let mut dst_ptr = std::ptr::null_mut();
             buffer.Lock(&mut dst_ptr, None, None)?;
             std::ptr::copy_nonoverlapping(pcm_i16.as_ptr() as *const u8, dst_ptr, byte_len);
             buffer.Unlock()?;
             buffer.SetCurrentLength(byte_len as u32)?;
 
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(pts_hns)?;
             sample.SetSampleDuration(duration_hns)?;
             self.writer.WriteSample(stream_idx, &sample)?;
@@ -476,6 +572,12 @@ impl Mp4Encoder {
     pub fn finalize(&mut self) -> windows::core::Result<()> {
         if !self.finalized {
             self.finalized = true;
+            self.audio_sample_pool.clear();
+            self.audio_sample_pool.shrink_to_fit();
+            self.cpu_sample_pool.clear();
+            self.cpu_sample_pool.shrink_to_fit();
+            self.nv12_sample_pool.clear();
+            self.nv12_sample_pool.shrink_to_fit();
             unsafe { self.writer.Finalize()? };
         }
         Ok(())

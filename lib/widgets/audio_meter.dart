@@ -108,25 +108,27 @@ class AudioMixerChannel extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 8),
-        SpringValue(
-          target: activePeak,
-          role: SpringRole.fastSpatial,
-          builder: (ctx, level, _) {
-            return ClipRRect(
-              borderRadius: BorderRadius.circular(2),
-              child: SizedBox(
-                height: 4,
-                width: double.infinity,
-                child: CustomPaint(
-                  painter: _LevelMeterPainter(
-                    level: level.clamp(0.0, 1.0),
-                    trackColor: cs.surfaceContainerHighest,
-                    fillColor: level > 0.90 ? cs.error : cs.primary,
+        RepaintBoundary(
+          child: SpringValue(
+            target: activePeak,
+            role: SpringRole.fastSpatial,
+            builder: (ctx, level, _) {
+              return ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: SizedBox(
+                  height: 4,
+                  width: double.infinity,
+                  child: CustomPaint(
+                    painter: _LevelMeterPainter(
+                      level: level.clamp(0.0, 1.0),
+                      trackColor: cs.surfaceContainerHighest,
+                      fillColor: level > 0.90 ? cs.error : cs.primary,
+                    ),
                   ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
         const SizedBox(height: 2),
         Md3eSlider(
@@ -153,13 +155,18 @@ class _LevelMeterPainter extends CustomPainter {
   final Color trackColor;
   final Color fillColor;
 
+  static final Paint _trackPaint = Paint();
+  static final Paint _fillPaint = Paint();
+
   @override
   void paint(Canvas canvas, Size size) {
-    canvas.drawRect(Offset.zero & size, Paint()..color = trackColor);
+    _trackPaint.color = trackColor;
+    canvas.drawRect(Offset.zero & size, _trackPaint);
     if (level <= 0.004) return;
+    _fillPaint.color = fillColor;
     canvas.drawRect(
       Rect.fromLTWH(0, 0, size.width * level, size.height),
-      Paint()..color = fillColor,
+      _fillPaint,
     );
   }
 
