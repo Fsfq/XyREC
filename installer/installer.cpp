@@ -440,6 +440,17 @@ const HitRect* FindHit(int id) {
   return nullptr;
 }
 
+void BuildAsymRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float rl, float rr) {
+  float dl = std::max(0.5f, rl * 2.0f);
+  float dr = std::max(0.5f, rr * 2.0f);
+  path.Reset();
+  path.AddArc(r.X, r.Y, dl, dl, 180, 90);
+  path.AddArc(r.X + r.Width - dr, r.Y, dr, dr, 270, 90);
+  path.AddArc(r.X + r.Width - dr, r.Y + r.Height - dr, dr, dr, 0, 90);
+  path.AddArc(r.X, r.Y + r.Height - dl, dl, dl, 90, 90);
+  path.CloseFigure();
+}
+
 void PaintWindow(HWND hwnd) {
   PAINTSTRUCT ps{};
   HDC hdc = BeginPaint(hwnd, &ps);
@@ -497,26 +508,40 @@ void PaintWindow(HWND hwnd) {
     g.DrawString(L"Папка установки", -1, &lbl_font,
                  Gdiplus::RectF(pad, S(68), cw - pad * 2, S(18)), &fmt_left, &muted_br);
 
-    Gdiplus::RectF path_box(pad, S(92), cw - pad * 2 - S(92), S(38));
-    FillRoundRect(g, path_box, S(10), Gdiplus::Color(255, 14, 14, 14));
-    DrawRoundRect(g, path_box, S(10), Gdiplus::Color(255, 36, 36, 36), 1.0f);
-    Gdiplus::RectF path_text_r(path_box.X + S(12), path_box.Y, path_box.Width - S(24), path_box.Height);
+    Gdiplus::RectF path_box(pad, S(92), cw - pad * 2 - S(87), S(38));
+    Gdiplus::GraphicsPath path_gp;
+    BuildAsymRoundRect(path_gp, path_box, S(12), S(4));
+    Gdiplus::SolidBrush path_bg(Gdiplus::Color(255, 14, 14, 14));
+    Gdiplus::Pen path_bd(Gdiplus::Color(255, 36, 36, 36), 1.0f);
+    g.FillPath(&path_bg, &path_gp);
+    g.DrawPath(&path_bd, &path_gp);
+    Gdiplus::RectF path_text_r(path_box.X + S(14), path_box.Y, path_box.Width - S(22), path_box.Height);
     g.DrawString(g_state->install_dir.c_str(), -1, &val_font, path_text_r, &fmt_left, &white_br);
 
     if (const auto* browse_btn = FindHit(kHitBrowse)) {
-      DrawPillButton(g, *fam, *browse_btn, L"Обзор", false, S(12.5f));
+      Gdiplus::GraphicsPath btn_gp;
+      BuildAsymRoundRect(btn_gp, browse_btn->rect, S(4), browse_btn->rect.Height * 0.5f);
+      int lum = static_cast<int>(18 + 18 * browse_btn->hover_t);
+      if (browse_btn->pressed) lum = 46;
+      Gdiplus::SolidBrush btn_bg(Gdiplus::Color(255, lum, lum, lum));
+      Gdiplus::Pen btn_bd(Gdiplus::Color(255, 42 + static_cast<int>(20 * browse_btn->hover_t),
+                                         42 + static_cast<int>(20 * browse_btn->hover_t),
+                                         42 + static_cast<int>(20 * browse_btn->hover_t)),
+                          1.0f);
+      g.FillPath(&btn_bg, &btn_gp);
+      g.DrawPath(&btn_bd, &btn_gp);
+      Gdiplus::StringFormat fmt_c;
+      fmt_c.SetAlignment(Gdiplus::StringAlignmentCenter);
+      fmt_c.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+      Gdiplus::Font btn_font(fam.get(), S(12.5f), Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+      g.DrawString(L"Обзор", -1, &btn_font, browse_btn->rect, &fmt_c, &white_br);
     }
 
-    Gdiplus::RectF sw_card(pad, S(150), cw - pad * 2, S(160));
-    FillRoundRect(g, sw_card, S(12), Gdiplus::Color(255, 11, 11, 11));
-    DrawRoundRect(g, sw_card, S(12), Gdiplus::Color(255, 28, 28, 28), 1.0f);
+    g.DrawLine(&div_pen, pad, S(146), static_cast<float>(cw) - pad, S(146));
 
     auto draw_sw = [&](int id, const wchar_t* text, bool val) {
       if (const auto* r = FindHit(id)) {
-        HitRect padded = *r;
-        padded.rect.X += S(12);
-        padded.rect.Width -= S(24);
-        DrawSwitchRow(g, *fam, padded, text, val, S(13), S(34), S(19));
+        DrawSwitchRow(g, *fam, *r, text, val, S(13), S(34), S(19));
       }
     };
     draw_sw(kHitChkDesktop, L"Ярлык на рабочем столе", g_state->chk_desktop);
