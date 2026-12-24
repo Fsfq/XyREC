@@ -7,26 +7,30 @@ use windows::core::{Interface, GUID, HSTRING};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_Quality,
-    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High, ICodecAPI, IMF2DBuffer,
+    eAVEncCommonRateControlMode_UnconstrainedVBR, eAVEncH264VProfile_High,
+    eAVEncH265VProfile_Main_420_8, ICodecAPI, IMF2DBuffer,
     IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
     MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255,
     MFNominalRange_16_235, MFStartup, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoChromaSubsampling_MPEG2,
+    MFVideoInterlace_Progressive,
     MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
     CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
-    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVGOPSize, MFSTARTUP_NOSOCKET,
+    CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncMPVGOPSize, MFSTARTUP_NOSOCKET,
     MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
     MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SINK_WRITER_D3D_MANAGER, MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE,
     MFTranscodeContainerType_FMPEG4,
-    MF_LOW_LATENCY, MFVideoFormat_AV1,
+    MF_LOW_LATENCY, MFVideoFormat_AV1, MFTranscodeContainerType_MPEG4,
     MF_VERSION,
 };
 use windows::Win32::Foundation::{VARIANT_FALSE, VARIANT_TRUE};
@@ -235,10 +239,16 @@ impl Mp4Encoder {
             MFCreateAttributes(&mut attrs, 6)?;
             let attrs = attrs.ok_or_else(windows::core::Error::from_thread)?;
 
-            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_FMPEG4)?;
+            let container = match codec {
+                VideoCodec::H264 => MFTranscodeContainerType_FMPEG4,
+                VideoCodec::Hevc | VideoCodec::Av1 => MFTranscodeContainerType_MPEG4,
+            };
+            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &container)?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, if use_hw { 1 } else { 0 })?;
             attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            if fps >= 120 || encoder_preset == EncoderPreset::Speed {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
 
             let mut dxgi_manager_keep: Option<IMFDXGIDeviceManager> = None;
             if input_path == VideoInputPath::GpuNv12 {
@@ -276,8 +286,15 @@ impl Mp4Encoder {
             out_video.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
             out_video.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
             out_video.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range)?;
+            let _ = out_video.SetUINT32(
+                &MF_MT_VIDEO_CHROMA_SITING,
+                MFVideoChromaSubsampling_MPEG2.0 as u32,
+            );
             if codec == VideoCodec::H264 {
                 let _ = out_video.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
+            } else if codec == VideoCodec::Hevc {
+                let _ = out_video
+                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32);
             }
 
             let video_stream = writer.AddStream(&out_video)?;
@@ -289,6 +306,10 @@ impl Mp4Encoder {
                     in_video.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
                     in_video.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
                     in_video.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, nominal_range)?;
+                    let _ = in_video.SetUINT32(
+                        &MF_MT_VIDEO_CHROMA_SITING,
+                        MFVideoChromaSubsampling_MPEG2.0 as u32,
+                    );
                 }
                 VideoInputPath::CpuRgb32 => {
                     in_video.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -321,18 +342,24 @@ impl Mp4Encoder {
                 let v_rc = variant_u32(rc_val);
                 let _ = codec_api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_rc);
 
-                let max_bps = bitrate_kbps.clamp(1000, 120_000).saturating_mul(1250);
-                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bps));
+                if rate_control == RateControlMode::Vbr {
+                    let max_bps = bitrate_kbps.clamp(1000, 120_000).saturating_mul(1750);
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &variant_u32(max_bps));
+                }
 
                 if rate_control == RateControlMode::Quality {
-                    let v_q = variant_u32(quality.clamp(45, 85));
+                    let v_q = variant_u32(quality.clamp(45, 95));
                     let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQuality, &v_q);
                 }
 
-                let qvs = match encoder_preset {
-                    EncoderPreset::Speed => 35u32,
-                    EncoderPreset::Balanced => 55u32,
-                    EncoderPreset::Quality => 75u32,
+                let qvs = if fps >= 120 && encoder_preset == EncoderPreset::Balanced {
+                    20u32
+                } else {
+                    match encoder_preset {
+                        EncoderPreset::Speed => 20u32,
+                        EncoderPreset::Balanced => 55u32,
+                        EncoderPreset::Quality => 75u32,
+                    }
                 };
                 let v_qvs = variant_u32(qvs);
                 let _ = codec_api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_qvs);
@@ -340,6 +367,10 @@ impl Mp4Encoder {
                 if codec == VideoCodec::H264 {
                     let v_cabac = variant_bool(true);
                     let _ = codec_api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_cabac);
+                }
+
+                if fps >= 120 || encoder_preset == EncoderPreset::Speed {
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &variant_u32(0));
                 }
 
                 let gop = fps.saturating_mul(keyframe_interval_sec.clamp(1, 10)).max(1);
@@ -383,7 +414,6 @@ impl Mp4Encoder {
             let attrs = attrs.ok_or_else(windows::core::Error::from_thread)?;
             attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_FMPEG4)?;
             attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
 
             let url = HSTRING::from(output_path.as_os_str());
             let writer = MFCreateSinkWriterFromURL(&url, None, &attrs)?;
@@ -446,7 +476,8 @@ impl Mp4Encoder {
                     return Some((idx, entry.0.clone()));
                 }
             }
-            if self.nv12_sample_pool.len() < 6 {
+            if self.nv12_sample_pool.len() < 40 {
+                // запас под батчи AMD VCN (до 40 слотов)
                 let tex = d3d.create_nv12_texture(self.width, self.height).ok()?;
                 let buffer: IMFMediaBuffer =
                     MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex, 0, false).ok()?;
@@ -584,6 +615,12 @@ impl Mp4Encoder {
     }
 }
 
+impl Drop for Mp4Encoder {
+    fn drop(&mut self) {
+        let _ = self.finalize();
+    }
+}
+
 fn normalize_aac_bitrate(kbps: u32) -> u32 {
     // Лимит AAC
     match kbps {
@@ -650,5 +687,11 @@ impl WavWriter {
         file.write_all(&header)?;
         file.flush()?;
         Ok(())
+    }
+}
+
+impl Drop for WavWriter {
+    fn drop(&mut self) {
+        let _ = self.finalize();
     }
 }

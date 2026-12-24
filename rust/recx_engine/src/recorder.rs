@@ -272,35 +272,68 @@ impl SharedMetrics {
     }
 
     fn set_error(&self, msg: String) {
-        if let Ok(mut e) = self.last_error.lock() {
-            *e = msg;
+        let changed = if let Ok(mut e) = self.last_error.lock() {
+            if *e != msg {
+                *e = msg;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.strings_ver.fetch_add(1, Ordering::Release);
         }
-        self.strings_ver.fetch_add(1, Ordering::Release);
         self.set_state(RecorderState::Error);
     }
 
     fn set_output_path(&self, path: String) {
-        if let Ok(mut p) = self.output_path.lock() {
-            *p = path;
+        let changed = if let Ok(mut p) = self.output_path.lock() {
+            if *p != path {
+                *p = path;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.strings_ver.fetch_add(1, Ordering::Release);
         }
-        self.strings_ver.fetch_add(1, Ordering::Release);
     }
 
     fn set_encoder_label(&self, label: String) {
-        if let Ok(mut l) = self.encoder_label.lock() {
-            *l = label;
+        let changed = if let Ok(mut l) = self.encoder_label.lock() {
+            if *l != label {
+                *l = label;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.strings_ver.fetch_add(1, Ordering::Release);
         }
-        self.strings_ver.fetch_add(1, Ordering::Release);
     }
 
     fn clear_error(&self) {
-        if let Ok(mut e) = self.last_error.lock() {
+        let changed = if let Ok(mut e) = self.last_error.lock() {
+            let was_non_empty = !e.is_empty();
             e.clear();
             if e.capacity() > 128 {
                 e.shrink_to_fit();
             }
+            was_non_empty
+        } else {
+            false
+        };
+        if changed {
+            self.strings_ver.fetch_add(1, Ordering::Release);
         }
-        self.strings_ver.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -800,11 +833,15 @@ impl RecXController {
 
     pub fn prepare_screenshot(&mut self) -> ScreenshotPlan {
         let out = generate_output_path(&self.config.output_dir, "XyREC_Shot", "png");
-        let rec_rx = if let Some(ref rec) = self.active_recording {
-            let (tx, rx) = mpsc::sync_channel(1);
-            if let Ok(mut slot) = rec.screenshot_req.lock() {
-                *slot = Some((out.clone(), tx));
-                Some(rx)
+        let rec_rx = if self.config.mode != CaptureMode::AudioOnly {
+            if let Some(ref rec) = self.active_recording {
+                let (tx, rx) = mpsc::sync_channel(1);
+                if let Ok(mut slot) = rec.screenshot_req.lock() {
+                    *slot = Some((out.clone(), tx));
+                    Some(rx)
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -1140,7 +1177,12 @@ fn run_idle_preview_thread(
         Ok(())
     })();
 
-    metrics.preview_active.store(false, Ordering::Release);
+    if !stop.load(Ordering::Acquire) {
+        metrics.preview_active.store(false, Ordering::Release);
+    }
+    if let Some((_, tx)) = screenshot_req.lock().ok().and_then(|mut s| s.take()) {
+        let _ = tx.send(Err("Предпросмотр остановлен".to_string()));
+    }
     unsafe {
         RoUninitialize();
         CoUninitialize();
@@ -1189,7 +1231,9 @@ fn run_recording_thread(
         if let Ok(meta) = std::fs::metadata(&output_path) {
             metrics.file_size_bytes.store(meta.len(), Ordering::Release);
         }
-        metrics.set_state(RecorderState::Idle);
+        if metrics.get_state() != RecorderState::Error {
+            metrics.set_state(RecorderState::Idle);
+        }
     }
 
     unsafe {
@@ -1348,6 +1392,7 @@ fn run_video_recording(
         .unwrap_or_else(|| capture.initial_size());
     let (out_w, out_h) = compute_output_size(init_sw, init_sh, cfg.resolution);
     let fps = cfg.fps.clamp(15, 240);
+    let _mmcss = crate::audio::MmcssGuard::register_capture();
     unsafe {
         let _ = windows::Win32::System::Threading::SetThreadPriority(
             windows::Win32::System::Threading::GetCurrentThread(),
@@ -1355,7 +1400,7 @@ fn run_video_recording(
         );
     }
     let has_any_audio = cfg.record_system_audio || cfg.record_mic;
-    // Всегда пишем AAC-дорожку в MP4, иначе Telegram/Discord определяют видео как GIF.
+    // без AAC тг и дискорд кидают видео как гифку
     let with_audio = true;
 
     let mut encoder = Mp4Encoder::create_video_mp4(
@@ -1442,7 +1487,12 @@ fn run_video_recording(
     let mut has_encoded_frame = false;
     let mut last_nv12_slot: Option<usize> = None;
 
+    let mut window_closed_err: Option<String> = None;
     while !stop_flag.load(Ordering::Relaxed) {
+        if capture.is_closed() {
+            window_closed_err = Some("Записываемое окно было закрыто".to_string());
+            break;
+        }
         if let Some(ref eng) = audio_engine {
             if let Ok(vols) = audio_volumes.lock() {
                 eng.set_volumes(vols.0, vols.1);
@@ -1470,33 +1520,51 @@ fn run_video_recording(
             continue;
         }
 
-        let now_hns = clock.elapsed_hns();
+        let mut now_hns = clock.elapsed_hns();
 
-        while ((audio_chunk_idx as i64) * audio_dur_hns) <= now_hns {
+        let mut audio_caught_up = 0usize;
+        while ((audio_chunk_idx as i64) * audio_dur_hns) <= now_hns && audio_caught_up < 8 {
             let pts = (audio_chunk_idx as i64) * audio_dur_hns;
             if let Some(ref eng) = audio_engine {
                 eng.mix_chunk_20ms(&mut audio_pcm);
             }
             let _ = encoder.write_pcm_audio(&audio_pcm, pts, audio_dur_hns);
             audio_chunk_idx += 1;
+            audio_caught_up += 1;
         }
 
         let target_video_hns = ((frame_idx as i128) * 10_000_000 / (fps as i128)) as i64;
         let next_video_hns = (((frame_idx + 1) as i128) * 10_000_000 / (fps as i128)) as i64;
         let exact_dur_hns = (next_video_hns - target_video_hns).max(1);
         if now_hns < target_video_hns {
-            let sleep_hns = (target_video_hns - now_hns).min(200_000);
-            if sleep_hns > 5_000 {
-                timer.sleep_hns(sleep_hns - 5_000);
+            let remaining_hns = target_video_hns - now_hns;
+            if remaining_hns > 200_000 {
+                timer.sleep_hns(200_000);
+                continue;
+            }
+            if remaining_hns > 5_000 {
+                timer.sleep_hns(remaining_hns - 5_000);
             }
             while clock.elapsed_hns() < target_video_hns && !stop_flag.load(Ordering::Relaxed) {
                 std::hint::spin_loop();
             }
-            continue;
+            if stop_flag.load(Ordering::Relaxed) || pause_flag.load(Ordering::Acquire) {
+                continue;
+            }
+            now_hns = clock.elapsed_hns();
+            while ((audio_chunk_idx as i64) * audio_dur_hns) <= now_hns && audio_caught_up < 8 {
+                let pts = (audio_chunk_idx as i64) * audio_dur_hns;
+                if let Some(ref eng) = audio_engine {
+                    eng.mix_chunk_20ms(&mut audio_pcm);
+                }
+                let _ = encoder.write_pcm_audio(&audio_pcm, pts, audio_dur_hns);
+                audio_chunk_idx += 1;
+                audio_caught_up += 1;
+            }
         }
 
-        // Сброс рассинхрона
-        if now_hns - target_video_hns > frame_dur_hns * 3 {
+        // догоняем рассинхрон (6 кадров, гасим микролаги DWM)
+        if now_hns - target_video_hns > frame_dur_hns * 6 {
             let expected_idx = ((now_hns as i128) * (fps as i128) / 10_000_000) as u64;
             let skipped = expected_idx.saturating_sub(frame_idx);
             if skipped > 0 {
@@ -1544,9 +1612,17 @@ fn run_video_recording(
                     .map(|c| !c.matches(sw, sh, out_w, out_h))
                     .unwrap_or(true);
                 if need_conv {
-                    enc_conv =
-                        GpuVideoConverter::new(&d3d, sw, sh, out_w, out_h, enc_is_nv12, full_range)
-                            .ok();
+                    enc_conv = GpuVideoConverter::new_with_fps(
+                        &d3d,
+                        sw,
+                        sh,
+                        out_w,
+                        out_h,
+                        enc_is_nv12,
+                        full_range,
+                        fps,
+                    )
+                    .ok();
                 }
 
                 match encoder.input_path {
@@ -1677,9 +1753,16 @@ fn run_video_recording(
                 ) {
                     if blt_convert(c, &src_tex, stex).is_ok() {
                         copy_to_staging(&d3d, stex, cur_stage);
-                        if prev_stage_primed
-                            && try_readback_staging_to_rgba(&d3d, prev_stage, pw, ph, &mut prev_rgba)
-                        {
+                        if !prev_stage_primed {
+                            prev_stage_primed = true;
+                            prev_stage_idx = 1 - prev_stage_idx;
+                        } else if try_readback_staging_to_rgba(
+                            &d3d,
+                            prev_stage,
+                            pw,
+                            ph,
+                            &mut prev_rgba,
+                        ) {
                             metrics.preview_width.store(pw, Ordering::Relaxed);
                             metrics.preview_height.store(ph, Ordering::Relaxed);
                             let notify = preview_store
@@ -1689,9 +1772,8 @@ fn run_video_recording(
                             if let Some((cb, ctx)) = notify {
                                 cb(ctx as *mut c_void);
                             }
+                            prev_stage_idx = 1 - prev_stage_idx;
                         }
-                        prev_stage_primed = true;
-                        prev_stage_idx = 1 - prev_stage_idx;
                     }
                 }
             }
@@ -1716,6 +1798,10 @@ fn run_video_recording(
         }
     }
 
+    if let Some((_, tx)) = screenshot_req.lock().ok().and_then(|mut s| s.take()) {
+        let _ = tx.send(Err("Запись завершена".to_string()));
+    }
+
     if let Some(mut eng) = audio_engine {
         eng.set_recording(false);
         eng.stop();
@@ -1724,6 +1810,10 @@ fn run_video_recording(
     encoder
         .finalize()
         .map_err(|e| format!("Ошибка финализации MP4: {}", e))?;
+
+    if let Some(err) = window_closed_err {
+        return Err(err);
+    }
 
     Ok(())
 }

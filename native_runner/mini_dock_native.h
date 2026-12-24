@@ -169,7 +169,7 @@ inline float SmoothStep(float t) {
 inline bool PollTelemetry(bool* out_state_changed = nullptr, bool* out_sec_changed = nullptr) {
   if (out_state_changed) *out_state_changed = false;
   if (out_sec_changed) *out_sec_changed = false;
-  if (!g_dock || !g_dock->api.get_telemetry_json) return false;
+  if (!g_dock || !g_dock->api.get_telemetry_json || !g_dock->api.free_string) return false;
   char* raw = g_dock->api.get_telemetry_json();
   if (!raw) return false;
 
@@ -191,7 +191,7 @@ inline bool PollTelemetry(bool* out_state_changed = nullptr, bool* out_sec_chang
     g_dock->elapsed_ms = 0;
   }
 
-  if (g_dock->api.free_string) g_dock->api.free_string(raw);
+  g_dock->api.free_string(raw);
 
   bool state_changed = (prev_rec != g_dock->is_recording || prev_pause != g_dock->is_paused);
   bool sec_changed = (prev_sec != (g_dock->elapsed_ms / 1000));
@@ -272,26 +272,41 @@ inline void EnsureTimeFont() {
   if (!g_dock) return;
   if (!g_dock->cached_fam) {
     auto* fam = new Gdiplus::FontFamily(L"Segoe UI Variable Text");
-    if (!fam->IsAvailable()) {
+    if (fam->GetLastStatus() != Gdiplus::Ok || !fam->IsAvailable()) {
       delete fam;
       fam = new Gdiplus::FontFamily(L"Segoe UI");
+      if (fam->GetLastStatus() != Gdiplus::Ok || !fam->IsAvailable()) {
+        delete fam;
+        fam = nullptr;
+      }
     }
     g_dock->cached_fam = fam;
   }
   if (!g_dock->cached_fmt) {
     auto* fmt = new Gdiplus::StringFormat();
-    fmt->SetAlignment(Gdiplus::StringAlignmentCenter);
-    fmt->SetLineAlignment(Gdiplus::StringAlignmentCenter);
-    g_dock->cached_fmt = fmt;
+    if (fmt->GetLastStatus() == Gdiplus::Ok) {
+      fmt->SetAlignment(Gdiplus::StringAlignmentCenter);
+      fmt->SetLineAlignment(Gdiplus::StringAlignmentCenter);
+      g_dock->cached_fmt = fmt;
+    } else {
+      delete fmt;
+    }
   }
-  if (!g_dock->cached_time_font || g_dock->cached_font_dpi != g_dock->dpi) {
+  if (g_dock->cached_fam &&
+      (!g_dock->cached_time_font || g_dock->cached_font_dpi != g_dock->dpi)) {
     if (g_dock->cached_time_font) {
       delete g_dock->cached_time_font;
       g_dock->cached_time_font = nullptr;
     }
-    g_dock->cached_time_font = new Gdiplus::Font(
+    auto* font = new Gdiplus::Font(
         g_dock->cached_fam, S(11.5f), Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-    g_dock->cached_font_dpi = g_dock->dpi;
+    if (font->GetLastStatus() == Gdiplus::Ok) {
+      g_dock->cached_time_font = font;
+      g_dock->cached_font_dpi = g_dock->dpi;
+    } else {
+      delete font;
+      g_dock->cached_font_dpi = 0;
+    }
   }
 }
 
@@ -413,23 +428,25 @@ inline void RenderLayeredDock() {
 
       EnsureTimeFont();
 
-      uint64_t total_sec = g_dock->elapsed_ms / 1000;
-      uint64_t mm = total_sec / 60;
-      uint64_t ss = total_sec % 60;
-      wchar_t time_buf[16]{};
-      swprintf_s(time_buf, L"%02llu:%02llu",
-                 static_cast<unsigned long long>(mm),
-                 static_cast<unsigned long long>(ss));
+      if (g_dock->cached_time_font && g_dock->cached_fmt) {
+        uint64_t total_sec = g_dock->elapsed_ms / 1000;
+        uint64_t mm = total_sec / 60;
+        uint64_t ss = total_sec % 60;
+        wchar_t time_buf[16]{};
+        swprintf_s(time_buf, L"%02llu:%02llu",
+                   static_cast<unsigned long long>(mm),
+                   static_cast<unsigned long long>(ss));
 
-      Gdiplus::Color tcol = g_dock->is_recording
-                                ? Gdiplus::Color(A(255), 255, 45, 45)
-                                : g_dock->is_paused
-                                      ? Gdiplus::Color(A(220), 180, 180, 180)
-                                      : Gdiplus::Color(A(245), 245, 245, 245);
-      Gdiplus::SolidBrush tbr(tcol);
-      g.DrawString(time_buf, -1, g_dock->cached_time_font,
-                   Gdiplus::RectF(0, S(16), static_cast<float>(w), S(22)),
-                   g_dock->cached_fmt, &tbr);
+        Gdiplus::Color tcol = g_dock->is_recording
+                                  ? Gdiplus::Color(A(255), 255, 45, 45)
+                                  : g_dock->is_paused
+                                        ? Gdiplus::Color(A(220), 180, 180, 180)
+                                        : Gdiplus::Color(A(245), 245, 245, 245);
+        Gdiplus::SolidBrush tbr(tcol);
+        g.DrawString(time_buf, -1, g_dock->cached_time_font,
+                     Gdiplus::RectF(0, S(16), static_cast<float>(w), S(22)),
+                     g_dock->cached_fmt, &tbr);
+      }
 
       {
         const auto& b = g_dock->btns[0];
@@ -656,6 +673,7 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
           }
           return 0;
         }
+        KillTimer(hwnd, kTimerLeave);
         float mx = static_cast<float>(GET_X_LPARAM(lp));
         float my = static_cast<float>(GET_Y_LPARAM(lp));
         bool hover_changed = false;
@@ -684,6 +702,7 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
 
     case WM_LBUTTONDOWN:
       if (g_dock) {
+        KillTimer(hwnd, kTimerLeave);
         float mx = static_cast<float>(GET_X_LPARAM(lp));
         float my = static_cast<float>(GET_Y_LPARAM(lp));
         int hit = HitTestButton(mx, my);
@@ -705,18 +724,27 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         g_dock->dragging = false;
         g_dock->drag_moved = false;
         g_dock->pressed_btn = kBtnNone;
+        POINT pt{};
+        GetCursorPos(&pt);
+        RECT wr{};
+        GetWindowRect(hwnd, &wr);
+        if (!PtInRect(&wr, pt)) {
+          g_dock->hovered = false;
+          for (auto& b : g_dock->btns) b.hovered = false;
+          StartAnimTimer(hwnd);
+        }
       }
       return 0;
 
     case WM_LBUTTONUP:
       if (g_dock) {
-        if (GetCapture() == hwnd) ReleaseCapture();
         bool was_drag = g_dock->dragging;
         bool moved = g_dock->drag_moved;
         int pressed = g_dock->pressed_btn;
         g_dock->dragging = false;
         g_dock->drag_moved = false;
         g_dock->pressed_btn = kBtnNone;
+        if (GetCapture() == hwnd) ReleaseCapture();
 
         if (!was_drag && pressed != kBtnNone) {
           float mx = static_cast<float>(GET_X_LPARAM(lp));
@@ -728,6 +756,15 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
           g_dock->hovered = true;
           StartAnimTimer(hwnd);
           SyncPollTimer();
+        }
+        POINT pt{};
+        GetCursorPos(&pt);
+        RECT wr{};
+        GetWindowRect(hwnd, &wr);
+        if (!PtInRect(&wr, pt)) {
+          g_dock->hovered = false;
+          for (auto& b : g_dock->btns) b.hovered = false;
+          StartAnimTimer(hwnd);
         }
       }
       return 0;
@@ -790,6 +827,11 @@ inline LRESULT CALLBACK MiniDockWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
           } else if (b.hover_t != bt) {
             b.hover_t = bt;
             dirty = true;
+          }
+        }
+        if (g_dock->expand_t < 0.72f) {
+          for (auto& b : g_dock->btns) {
+            b.hovered = false;
           }
         }
         if (dirty) {

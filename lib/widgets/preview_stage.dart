@@ -22,11 +22,16 @@ class _PreviewStageState extends State<PreviewStage> {
   late int _previewWidth;
   late int _previewHeight;
 
+  void _onController() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
     _syncFromTelemetry(widget.controller.telemetry);
     widget.controller.telemetryNotifier.addListener(_onTelemetry);
+    widget.controller.addListener(_onController);
   }
 
   @override
@@ -34,14 +39,17 @@ class _PreviewStageState extends State<PreviewStage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.telemetryNotifier.removeListener(_onTelemetry);
+      oldWidget.controller.removeListener(_onController);
       _syncFromTelemetry(widget.controller.telemetry);
       widget.controller.telemetryNotifier.addListener(_onTelemetry);
+      widget.controller.addListener(_onController);
     }
   }
 
   @override
   void dispose() {
     widget.controller.telemetryNotifier.removeListener(_onTelemetry);
+    widget.controller.removeListener(_onController);
     super.dispose();
   }
 
@@ -54,6 +62,7 @@ class _PreviewStageState extends State<PreviewStage> {
   }
 
   void _onTelemetry() {
+    if (!mounted) return;
     final tel = widget.controller.telemetry;
     if (tel.isRecording != _isRecording ||
         tel.isActive != _isActive ||
@@ -101,6 +110,7 @@ class _PreviewStageState extends State<PreviewStage> {
             isEcoPaused,
             controller.previewEnabled,
             hasTexture,
+            controller.previewTextureId,
           )),
           child: isAudioMode
               ? _AudioWaveformStage(
@@ -278,6 +288,10 @@ class _AudioWaveformStageState extends State<_AudioWaveformStage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.telemetryNotifier.removeListener(_onTelemetry);
+      _history.fillRange(0, _history.length, 0.0);
+      _head = 0;
+      _lastLevel = 0.0;
+      _version++;
       _sample(widget.controller.telemetry, force: true);
       widget.controller.telemetryNotifier.addListener(_onTelemetry);
     }
@@ -290,6 +304,7 @@ class _AudioWaveformStageState extends State<_AudioWaveformStage> {
   }
 
   void _onTelemetry() {
+    if (!mounted) return;
     if (_sample(widget.controller.telemetry)) {
       setState(() {});
     }
@@ -338,9 +353,11 @@ class _AudioWaveformStageState extends State<_AudioWaveformStage> {
                   ?.copyWith(color: cs.onSurfaceVariant),
             ),
             const SizedBox(height: 28),
-            SizedBox(
-              height: 76,
-              width: 440,
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 440),
+              child: SizedBox(
+                height: 76,
+                width: double.infinity,
               child: RepaintBoundary(
                 child: CustomPaint(
                   painter: _WaveformCurvePainter(
@@ -351,6 +368,7 @@ class _AudioWaveformStageState extends State<_AudioWaveformStage> {
                     secondary: cs.onSurfaceVariant,
                   ),
                 ),
+              ),
               ),
             ),
           ],

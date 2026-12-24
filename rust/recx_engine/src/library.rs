@@ -82,9 +82,20 @@ pub fn load_config() -> RecordingConfig {
 }
 
 pub fn save_config(cfg: &RecordingConfig) {
+    static SAVE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = SAVE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .ok();
     let path = settings_file_path();
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = fs::write(path, json);
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&path);
+                let _ = fs::rename(&tmp, &path);
+            }
+        }
     }
 }
 

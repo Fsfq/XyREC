@@ -32,8 +32,8 @@ impl<T> SendCom<T> {
 }
 
 struct SharedFrameState {
-    slots: [Option<SendCom<ID3D11Texture2D>>; 2],
-    sizes: [(u32, u32); 2],
+    slots: [Option<SendCom<ID3D11Texture2D>>; 3],
+    sizes: [(u32, u32); 3],
     write_idx: usize,
     read_idx: Option<usize>,
     pool_size: SizeInt32,
@@ -63,11 +63,15 @@ impl WgcCapture {
         let init_w = size.Width.max(16) as u32;
         let init_h = size.Height.max(16) as u32;
 
+        let safe_size = SizeInt32 {
+            Width: init_w as i32,
+            Height: init_h as i32,
+        };
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &d3d.winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
-            size,
+            3,
+            safe_size,
         )?;
 
         let session = frame_pool.CreateCaptureSession(&item)?;
@@ -77,14 +81,22 @@ impl WgcCapture {
         }
 
         let frame_state = Arc::new(Mutex::new(SharedFrameState {
-            slots: [None, None],
-            sizes: [(init_w, init_h), (init_w, init_h)],
+            slots: [None, None, None],
+            sizes: [(init_w, init_h), (init_w, init_h), (init_w, init_h)],
             write_idx: 0,
             read_idx: None,
-            pool_size: size,
+            pool_size: safe_size,
         }));
         let frame_seq = Arc::new(AtomicU64::new(0));
         let closed = Arc::new(AtomicBool::new(false));
+        let item_closed = Arc::clone(&closed);
+        let _ = item.Closed(&TypedEventHandler::<
+            GraphicsCaptureItem,
+            windows::core::IInspectable,
+        >::new(move |_, _| {
+            item_closed.store(true, Ordering::Release);
+            Ok(())
+        }));
 
         let cb_state = Arc::clone(&frame_state);
         let cb_seq = Arc::clone(&frame_seq);
@@ -159,7 +171,7 @@ impl WgcCapture {
                                         cb_ctx.get().CopyResource(dst_tex.get(), &src_tex);
                                     }
                                     guard.read_idx = Some(w_idx);
-                                    guard.write_idx = 1 - w_idx;
+                                    guard.write_idx = (w_idx + 1) % 3;
                                     cb_seq.fetch_add(1, Ordering::Release);
                                 }
                             }
@@ -169,18 +181,26 @@ impl WgcCapture {
                                 && (content_size.Width != guard.pool_size.Width
                                     || content_size.Height != guard.pool_size.Height)
                             {
-                                guard.pool_size = content_size;
                                 recreate_size = Some(content_size);
                             }
                         }
 
                         if let Some(new_size) = recreate_size {
-                            let _ = pool.Recreate(
-                                cb_winrt_dev.get(),
-                                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                                2,
-                                new_size,
-                            );
+                            if !cb_closed.load(Ordering::Acquire) {
+                                if pool
+                                    .Recreate(
+                                        cb_winrt_dev.get(),
+                                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                                        3,
+                                        new_size,
+                                    )
+                                    .is_ok()
+                                {
+                                    if let Ok(mut guard) = cb_state.lock() {
+                                        guard.pool_size = new_size;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -211,6 +231,10 @@ impl WgcCapture {
         self.frame_seq.load(Ordering::Acquire)
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub fn latest_texture(&self) -> Option<(ID3D11Texture2D, u32, u32)> {
         let guard = self.frame_state.lock().ok()?;
         let r_idx = guard.read_idx?;
@@ -226,7 +250,7 @@ impl Drop for WgcCapture {
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
         if let Ok(mut guard) = self.frame_state.lock() {
-            guard.slots = [None, None];
+            guard.slots = [None, None, None];
             guard.read_idx = None;
         }
     }

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import '../ffi/recx_controller.dart';
 import '../services/update_service.dart';
@@ -481,16 +483,24 @@ class _UpdateCardState extends State<_UpdateCard> {
       _progress = 0;
       _status = 'Загрузка ${info.tagName}...';
     });
+    File? downloaded;
     try {
-      final file = await UpdateService.downloadInstaller(
+      downloaded = await UpdateService.downloadInstaller(
         url,
         onProgress: (p) {
           if (mounted) setState(() => _progress = p);
         },
       );
-      await UpdateService.runInstaller(file);
+      if (!mounted) return;
+      await UpdateService.runInstaller(downloaded);
+      if (!mounted) return;
       widget.controller.forceQuit();
     } catch (_) {
+      if (downloaded != null) {
+        try {
+          if (await downloaded.exists()) await downloaded.delete();
+        } catch (_) {}
+      }
       if (!mounted) return;
       setState(() {
         _downloading = false;

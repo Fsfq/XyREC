@@ -135,6 +135,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ],
       ),
     );
+    if (!mounted) return;
     if (confirmed == true) {
       widget.controller.deleteRecording(entry);
     }

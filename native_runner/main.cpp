@@ -123,9 +123,17 @@ struct PreviewTextureBridge {
   std::atomic<int64_t> texture_id{-1};
   std::mutex mutex;
   std::atomic<bool> active{true};
+  std::atomic<int> in_flight{0};
   std::vector<uint8_t> pixel_buf;
   FlutterDesktopPixelBuffer descriptor{};
 };
+
+static void ReleasePreviewPixelBuffer(void* context) {
+  auto* bridge = static_cast<PreviewTextureBridge*>(context);
+  if (bridge) {
+    bridge->in_flight.fetch_sub(1, std::memory_order_release);
+  }
+}
 
 static const FlutterDesktopPixelBuffer* CopyPreviewPixelBuffer(
     size_t /*width*/,
@@ -139,6 +147,9 @@ static const FlutterDesktopPixelBuffer* CopyPreviewPixelBuffer(
     return nullptr;
   }
   std::lock_guard<std::mutex> lock(bridge->mutex);
+  if (bridge->in_flight.load(std::memory_order_acquire) != 0) {
+    return nullptr;
+  }
 
   uint32_t w = 0;
   uint32_t h = 0;
@@ -162,11 +173,12 @@ static const FlutterDesktopPixelBuffer* CopyPreviewPixelBuffer(
     return nullptr;
   }
 
+  bridge->in_flight.fetch_add(1, std::memory_order_acq_rel);
   bridge->descriptor.buffer = bridge->pixel_buf.data();
   bridge->descriptor.width = w;
   bridge->descriptor.height = h;
-  bridge->descriptor.release_callback = nullptr;
-  bridge->descriptor.release_context = nullptr;
+  bridge->descriptor.release_callback = ReleasePreviewPixelBuffer;
+  bridge->descriptor.release_context = bridge;
   return &bridge->descriptor;
 }
 
@@ -203,6 +215,7 @@ static AppState* g_app = nullptr;
 static void ShrinkPreviewBuffer(AppState* app) {
   if (!app) return;
   std::lock_guard<std::mutex> lock(app->preview.mutex);
+  if (app->preview.in_flight.load(std::memory_order_acquire) != 0) return;
   if (app->preview.pixel_buf.capacity() > 0) {
     std::vector<uint8_t>().swap(app->preview.pixel_buf);
   }
@@ -210,14 +223,14 @@ static void ShrinkPreviewBuffer(AppState* app) {
 }
 
 static bool IsRecordingActive() {
-  if (!g_app || !g_app->rust.get_telemetry_json) return false;
+  if (!g_app || !g_app->rust.get_telemetry_json || !g_app->rust.free_string) return false;
   char* raw = g_app->rust.get_telemetry_json();
   if (!raw) return false;
   bool rec = (std::strstr(raw, "\"state\":\"recording\"") != nullptr ||
               std::strstr(raw, "\"state\": \"recording\"") != nullptr ||
               std::strstr(raw, "\"state\":\"paused\"") != nullptr ||
               std::strstr(raw, "\"state\": \"paused\"") != nullptr);
-  if (g_app->rust.free_string) g_app->rust.free_string(raw);
+  g_app->rust.free_string(raw);
   return rec;
 }
 
@@ -239,7 +252,7 @@ static void SetEcoQoS(bool enable_throttling) {
   state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
   state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
   state.StateMask = enable_throttling ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
-  // ProcessPowerThrottling == 4
+  // 4 = ProcessPowerThrottling
   fn(GetCurrentProcess(), 4, &state, sizeof(state));
 }
 
@@ -250,9 +263,16 @@ static void TrimWorkingSet() {
 }
 
 static std::wstring GetExeDir() {
-  wchar_t buf[MAX_PATH];
-  DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-  std::wstring full(buf, len);
+  std::wstring full(MAX_PATH, L'\0');
+  for (;;) {
+    DWORD len = GetModuleFileNameW(nullptr, &full[0], static_cast<DWORD>(full.size()));
+    if (len == 0) return L".";
+    if (len < full.size() - 1) {
+      full.resize(len);
+      break;
+    }
+    full.resize(full.size() * 2);
+  }
   size_t pos = full.find_last_of(L"\\/");
   return (pos == std::wstring::npos) ? L"." : full.substr(0, pos);
 }
@@ -470,6 +490,10 @@ static void ShowTrayMenu(HWND hwnd) {
 }
 
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == WM_DPICHANGED) {
+    RefreshTrayIconForDpi(hwnd, HIWORD(wp));
+  }
+
   if (g_app && g_app->controller) {
     LRESULT flutter_result = 0;
     if (FlutterDesktopViewControllerHandleTopLevelWindowProc(
@@ -559,7 +583,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_SIZE: {
       bool minimized = (wp == SIZE_MINIMIZED);
-      SyncWindowVisible(!minimized);
+      if (g_app && !g_app->mini_mode && IsWindowVisible(hwnd)) {
+        SyncWindowVisible(!minimized);
+      }
       if (minimized) {
         ShrinkPreviewBuffer(g_app);
         TrimWorkingSet();
@@ -583,8 +609,6 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_DPICHANGED: {
-      UINT new_dpi = HIWORD(wp);
-      RefreshTrayIconForDpi(hwnd, new_dpi);
       auto* suggested = reinterpret_cast<const RECT*>(lp);
       if (suggested) {
         SetWindowPos(
@@ -629,23 +653,32 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       xyrec_minidock::DestroyNativeMiniDock();
       RemoveTrayIcon();
       if (g_app) {
+        g_app->preview.active.store(false, std::memory_order_release);
         if (g_app->rust.set_preview_cb) {
           g_app->rust.set_preview_cb(nullptr, nullptr);
-        }
-        if (g_app->rust.shutdown) {
-          g_app->rust.shutdown();
         }
         {
           FlutterDesktopTextureRegistrarRef reg =
               g_app->preview.registrar.exchange(nullptr, std::memory_order_acq_rel);
           int64_t tid =
               g_app->preview.texture_id.exchange(-1, std::memory_order_acq_rel);
-          std::lock_guard<std::mutex> lk(g_app->preview.mutex);
           if (reg && tid >= 0) {
             FlutterDesktopTextureRegistrarUnregisterExternalTexture(
                 reg, tid, nullptr, nullptr);
           }
-          if (g_app->preview.pixel_buf.capacity() > 0) {
+        }
+        if (g_app->rust.shutdown) {
+          g_app->rust.shutdown();
+        }
+        for (int wait_i = 0;
+             wait_i < 25 && g_app->preview.in_flight.load(std::memory_order_acquire) != 0;
+             ++wait_i) {
+          Sleep(10);
+        }
+        {
+          std::lock_guard<std::mutex> lk(g_app->preview.mutex);
+          if (g_app->preview.in_flight.load(std::memory_order_acquire) == 0 &&
+              g_app->preview.pixel_buf.capacity() > 0) {
             std::vector<uint8_t>().swap(g_app->preview.pixel_buf);
           }
           g_app->preview.descriptor = {};
@@ -658,6 +691,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           FreeLibrary(g_app->rust.dll);
           g_app->rust.dll = nullptr;
         }
+        g_app = nullptr;
       }
       PostQuitMessage(0);
       return 0;
@@ -665,6 +699,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   }
 
   if (g_app && g_app->taskbar_created_msg != 0 && msg == g_app->taskbar_created_msg) {
+    if (g_app->tray_icon.hIcon) {
+      DestroyIcon(g_app->tray_icon.hIcon);
+      g_app->tray_icon.hIcon = nullptr;
+    }
     g_app->tray_added = false;
     EnsureTrayIcon(hwnd, g_app->hinstance);
     return 0;
@@ -679,7 +717,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   if (instance_mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
     HWND existing = FindWindowW(kClassName, nullptr);
     if (existing) {
-      ShowWindow(existing, SW_RESTORE);
+      PostMessageW(existing, WM_APP_SET_MINI_MODE, 0, 0);
       SetForegroundWindow(existing);
     }
     CloseHandle(instance_mutex);
@@ -822,11 +860,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     int64_t tid =
         FlutterDesktopTextureRegistrarRegisterExternalTexture(tex_reg, &tex_info);
-    app.preview.texture_id.store(tid, std::memory_order_release);
-    app.rust.set_texture_id(tid);
-    app.rust.set_preview_cb(OnRustPreviewFrameReady, &app.preview);
-    FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
-        tex_reg, tid);
+    if (tid >= 0) {
+      app.preview.texture_id.store(tid, std::memory_order_release);
+      app.rust.set_texture_id(tid);
+      app.rust.set_preview_cb(OnRustPreviewFrameReady, &app.preview);
+      FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(
+          tex_reg, tid);
+    }
   }
 
   FlutterDesktopViewRef view = FlutterDesktopViewControllerGetView(app.controller);

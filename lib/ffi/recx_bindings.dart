@@ -142,7 +142,10 @@ class RecXBindings {
     }
   }
 
-  void shutdown() => _shutdown();
+  void shutdown() {
+    _shutdown();
+    _instance = null;
+  }
   int getTextureId() => _getTextureId();
   String getSourcesJson() => _takeString(_getSourcesJson());
   String getConfigJson() => _takeString(_getConfigJson());

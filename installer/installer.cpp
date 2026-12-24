@@ -201,7 +201,8 @@ void RunInstallWorker() {
   PayloadFooter footer{};
   uint64_t file_len = 0;
   if (!ReadPayloadFooter(exe, &footer, &file_len) ||
-      footer.comp_size + sizeof(PayloadFooter) >= file_len) {
+      file_len <= sizeof(PayloadFooter) ||
+      footer.comp_size >= file_len - sizeof(PayloadFooter)) {
     fail(L"Пакет установки повреждён или не содержит файлов.");
     return;
   }
@@ -238,7 +239,20 @@ void RunInstallWorker() {
     fail(L"Системный декодер сжатия недоступен.");
     return;
   }
-  std::vector<uint8_t> raw_buf(static_cast<size_t>(footer.raw_size));
+  const uint64_t kMaxRawBytes = 512ULL * 1024 * 1024;
+  if (footer.raw_size == 0 || footer.raw_size > kMaxRawBytes) {
+    CloseDecompressor(decomp);
+    fail(L"Некорректный размер архива установки.");
+    return;
+  }
+  std::vector<uint8_t> raw_buf;
+  try {
+    raw_buf.resize(static_cast<size_t>(footer.raw_size));
+  } catch (const std::bad_alloc&) {
+    CloseDecompressor(decomp);
+    fail(L"Недостаточно памяти для распаковки архива.");
+    return;
+  }
   SIZE_T out_size = 0;
   BOOL dec_ok = Decompress(decomp, comp_buf.data(), comp_buf.size(),
                            raw_buf.data(), raw_buf.size(), &out_size);
@@ -278,19 +292,25 @@ void RunInstallWorker() {
 
   for (uint32_t i = 0; i < file_count; ++i) {
     uint32_t path_len = 0;
-    if (!read_u32(path_len) || cursor + path_len > raw_buf.size()) {
+    if (!read_u32(path_len) || path_len == 0 || path_len > raw_buf.size() - cursor) {
       fail(L"Ошибка структуры архива.");
       return;
     }
     std::string rel_utf8(reinterpret_cast<const char*>(raw_buf.data() + cursor), path_len);
     cursor += path_len;
     uint64_t data_len = 0;
-    if (!read_u64(data_len) || cursor + data_len > raw_buf.size()) {
+    if (!read_u64(data_len) || data_len > raw_buf.size() - cursor) {
       fail(L"Ошибка чтения файла из архива.");
       return;
     }
 
     std::wstring rel_w = Utf8ToWide(rel_utf8);
+    if (rel_w.empty() || rel_w[0] == L'\\' || rel_w[0] == L'/' ||
+        rel_w.find(L'\0') != std::wstring::npos ||
+        rel_w.find(L':') != std::wstring::npos || rel_w.find(L"..") != std::wstring::npos) {
+      fail(L"Небезопасный путь в архиве.");
+      return;
+    }
     float frac = 0.18f + 0.68f * (static_cast<float>(i + 1) / static_cast<float>(file_count));
     SetStatus(L"Копирование: " + rel_w, frac);
 
@@ -441,8 +461,9 @@ const HitRect* FindHit(int id) {
 }
 
 void BuildAsymRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float rl, float rr) {
-  float dl = std::max(0.5f, rl * 2.0f);
-  float dr = std::max(0.5f, rr * 2.0f);
+  float max_d = std::max(0.5f, std::min(r.Width, r.Height));
+  float dl = std::min(max_d, std::max(0.5f, rl * 2.0f));
+  float dr = std::min(max_d, std::max(0.5f, rr * 2.0f));
   path.Reset();
   path.AddArc(r.X, r.Y, dl, dl, 180, 90);
   path.AddArc(r.X + r.Width - dr, r.Y, dr, dr, 270, 90);
@@ -908,9 +929,29 @@ LRESULT CALLBACK SetupWndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
 
+    case WM_CAPTURECHANGED:
+      if (g_state) {
+        g_state->captured_hit = kHitNone;
+        for (auto& h : g_state->hits) h.pressed = false;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+
     case WM_APP_DONE:
       if (g_state) {
         if (g_state->worker.joinable()) g_state->worker.join();
+        if (g_state->silent_update) {
+          if (g_state->install_ok) {
+            std::wstring app_exe = g_state->install_dir + L"\\xyrec.exe";
+            ShellExecuteW(nullptr, L"open", app_exe.c_str(), nullptr,
+                          g_state->install_dir.c_str(), SW_SHOWNORMAL);
+            PostQuitMessage(0);
+          } else {
+            PostQuitMessage(1);
+          }
+          DestroyWindow(hwnd);
+          return 0;
+        }
         g_state->page = kPageDone;
         InvalidateRect(hwnd, nullptr, FALSE);
       }
@@ -962,9 +1003,23 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     state.install_dir = local_app.empty() ? L"C:\\XyREC" : (local_app + L"\\Programs\\XyREC");
   }
 
-  if (lpCmdLine && (wcsstr(lpCmdLine, L"--update") || wcsstr(lpCmdLine, L"--silent"))) {
-    state.silent_update = true;
-    state.chk_launch = true;
+  if (lpCmdLine) {
+    std::wstring cmd(lpCmdLine);
+    auto has_flag = [&](const wchar_t* flag) -> bool {
+      size_t flen = wcslen(flag);
+      size_t pos = 0;
+      while ((pos = cmd.find(flag, pos)) != std::wstring::npos) {
+        bool left_ok = (pos == 0 || cmd[pos - 1] == L' ' || cmd[pos - 1] == L'\t');
+        bool right_ok = (pos + flen == cmd.size() || cmd[pos + flen] == L' ' || cmd[pos + flen] == L'\t');
+        if (left_ok && right_ok) return true;
+        pos += flen;
+      }
+      return false;
+    };
+    if (has_flag(L"--update") || has_flag(L"--silent")) {
+      state.silent_update = true;
+      state.chk_launch = true;
+    }
   }
 
   PayloadFooter footer{};
@@ -999,6 +1054,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
     auto fn = reinterpret_cast<FnGetDpiForMonitor>(GetProcAddress(sh, "GetDpiForMonitor"));
     UINT dx = 96, dy = 96;
     if (fn && SUCCEEDED(fn(mon, 0, &dx, &dy))) init_dpi = dx;
+    FreeLibrary(sh);
   }
   state.dpi = init_dpi;
 
@@ -1011,7 +1067,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
       WS_EX_APPWINDOW, kCls, L"XyREC — Установка",
       WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
       win_x, win_y, win_w, win_h, nullptr, nullptr, hInstance, nullptr);
-  if (!hwnd) return 1;
+  if (!hwnd) {
+    Gdiplus::GdiplusShutdown(gdi_token);
+    CoUninitialize();
+    return 1;
+  }
 
   state.hwnd = hwnd;
   state.dpi = GetDpiForHwnd(hwnd);
@@ -1036,5 +1096,5 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int) {
 
   Gdiplus::GdiplusShutdown(gdi_token);
   CoUninitialize();
-  return 0;
+  return static_cast<int>(msg.wParam);
 }

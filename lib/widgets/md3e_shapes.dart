@@ -76,8 +76,11 @@ class _Md3eHeroRecordButtonState extends State<Md3eHeroRecordButton>
     _toBg = bg;
 
     final spring = resolveSpring(context, SpringRole.fastSpatial);
-    _anim.value = 0.0;
-    _anim.animateWith(SpringSimulation(spring, 0.0, 1.0, 0.0));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _anim.value = 0.0;
+      _anim.animateWith(SpringSimulation(spring, 0.0, 1.0, 0.0));
+    });
   }
 
   @override

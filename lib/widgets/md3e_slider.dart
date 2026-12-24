@@ -85,6 +85,7 @@ class _Md3eSliderState extends State<Md3eSlider> {
                     }
                   : null,
               onTapUp: enabled ? (_) => setState(() => _dragging = false) : null,
+              onTapCancel: enabled ? () => setState(() => _dragging = false) : null,
               child: SizedBox(
                 height: widget.handleHeight + 8,
                 width: double.infinity,
@@ -130,6 +131,9 @@ class _Md3eSliderPainter extends CustomPainter {
   final Color activeColor;
   final Color inactiveColor;
 
+  static final Paint _activePaint = Paint();
+  static final Paint _inactivePaint = Paint();
+
   @override
   void paint(Canvas canvas, Size size) {
     const pad = 6.0;
@@ -142,6 +146,9 @@ class _Md3eSliderPainter extends CustomPainter {
     final trackRadius = Radius.circular(trackHeight / 2);
     const innerRadius = Radius.circular(2.0);
 
+    _activePaint.color = activeColor;
+    _inactivePaint.color = inactiveColor;
+
     final activeEnd = handleX - halfHandle - gap;
     if (activeEnd > pad) {
       canvas.drawRRect(
@@ -152,7 +159,7 @@ class _Md3eSliderPainter extends CustomPainter {
           topRight: innerRadius,
           bottomRight: innerRadius,
         ),
-        Paint()..color = activeColor,
+        _activePaint,
       );
     }
 
@@ -167,7 +174,7 @@ class _Md3eSliderPainter extends CustomPainter {
           topRight: trackRadius,
           bottomRight: trackRadius,
         ),
-        Paint()..color = inactiveColor,
+        _inactivePaint,
       );
     }
 
@@ -180,7 +187,7 @@ class _Md3eSliderPainter extends CustomPainter {
         ),
         Radius.circular(handleWidth / 2),
       ),
-      Paint()..color = activeColor,
+      _activePaint,
     );
   }
 
@@ -188,6 +195,8 @@ class _Md3eSliderPainter extends CustomPainter {
   bool shouldRepaint(_Md3eSliderPainter old) =>
       (old.ratio - ratio).abs() > 0.0005 ||
       (old.handleWidth - handleWidth).abs() > 0.02 ||
+      old.trackHeight != trackHeight ||
+      old.handleHeight != handleHeight ||
       old.activeColor != activeColor ||
       old.inactiveColor != inactiveColor;
 }

@@ -114,7 +114,11 @@ inline bool CreateDirsRecursive(const std::wstring& dir) {
          GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
-inline bool DeleteTreeExcept(const std::wstring& dir, const std::wstring& keep_file_lower) {
+inline bool DeleteTreeExcept(const std::wstring& dir_in, const std::wstring& keep_file_lower) {
+  std::wstring dir = dir_in;
+  while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
+    dir.pop_back();
+  }
   std::wstring pattern = dir + L"\\*";
   WIN32_FIND_DATAW fd{};
   HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
@@ -124,6 +128,10 @@ inline bool DeleteTreeExcept(const std::wstring& dir, const std::wstring& keep_f
     std::wstring name = fd.cFileName;
     if (name == L"." || name == L"..") continue;
     std::wstring full = dir + L"\\" + name;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+      any_kept = true;
+      continue;
+    }
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
       if (!DeleteTreeExcept(full, L"")) {
         any_kept = true;

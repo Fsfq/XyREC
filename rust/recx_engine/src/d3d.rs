@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
     DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Graphics::Imaging::{
@@ -243,6 +243,20 @@ impl GpuVideoConverter {
         output_is_nv12: bool,
         full_range: bool,
     ) -> windows::core::Result<Self> {
+        Self::new_with_fps(d3d, src_w, src_h, dst_w, dst_h, output_is_nv12, full_range, 60)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_fps(
+        d3d: &D3dContext,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        output_is_nv12: bool,
+        full_range: bool,
+        fps: u32,
+    ) -> windows::core::Result<Self> {
         let video_device = d3d
             .video_device
             .clone()
@@ -252,18 +266,25 @@ impl GpuVideoConverter {
             .clone()
             .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
 
+        let rate = DXGI_RATIONAL {
+            Numerator: fps.max(1),
+            Denominator: 1,
+        };
+        let prefer_speed = !output_is_nv12
+            || fps >= 120
+            || (src_w as u64).saturating_mul(src_h as u64) >= 2560 * 1440;
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: Default::default(),
+            InputFrameRate: rate,
             InputWidth: src_w,
             InputHeight: src_h,
-            OutputFrameRate: Default::default(),
+            OutputFrameRate: rate,
             OutputWidth: dst_w,
             OutputHeight: dst_h,
-            Usage: if output_is_nv12 {
-                D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
-            } else {
+            Usage: if prefer_speed {
                 D3D11_VIDEO_USAGE_OPTIMAL_SPEED
+            } else {
+                D3D11_VIDEO_USAGE_OPTIMAL_QUALITY
             },
         };
 
@@ -315,8 +336,8 @@ impl GpuVideoConverter {
                 src_h,
                 dst_w,
                 dst_h,
-                cached_in_views: std::cell::RefCell::new(Vec::with_capacity(2)),
-                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(4)),
+                cached_in_views: std::cell::RefCell::new(Vec::with_capacity(4)),
+                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(12)),
             })
         }
     }
@@ -338,12 +359,16 @@ impl GpuVideoConverter {
             .clone()
             .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_NOINTERFACE))?;
 
+        let default_rate = DXGI_RATIONAL {
+            Numerator: 60,
+            Denominator: 1,
+        };
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputFrameRate: Default::default(),
+            InputFrameRate: default_rate,
             InputWidth: src_w,
             InputHeight: src_h,
-            OutputFrameRate: Default::default(),
+            OutputFrameRate: default_rate,
             OutputWidth: dst_w,
             OutputHeight: dst_h,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
@@ -392,8 +417,8 @@ impl GpuVideoConverter {
                 src_h,
                 dst_w,
                 dst_h,
-                cached_in_views: std::cell::RefCell::new(Vec::with_capacity(2)),
-                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(4)),
+                cached_in_views: std::cell::RefCell::new(Vec::with_capacity(4)),
+                cached_out_view: std::cell::RefCell::new(Vec::with_capacity(12)),
             })
         }
     }
@@ -449,7 +474,7 @@ pub fn blt_convert(
                 )?;
                 let v = v.ok_or_else(windows::core::Error::from_thread)?;
                 let mut cache = conv.cached_in_views.borrow_mut();
-                if cache.len() >= 2 {
+                if cache.len() >= 4 {
                     cache.remove(0);
                 }
                 cache.push((src_ptr, src_texture.clone(), v.clone()));
@@ -485,7 +510,7 @@ pub fn blt_convert(
                 )?;
                 let v = v.ok_or_else(windows::core::Error::from_thread)?;
                 let mut cache = conv.cached_out_view.borrow_mut();
-                if cache.len() >= 4 {
+                if cache.len() >= 12 {
                     cache.remove(0);
                 }
                 cache.push((dst_ptr, dst_texture.clone(), v.clone()));
@@ -541,6 +566,10 @@ pub fn readback_bgra_to_rgba(
 
         let src_base = mapped.pData as *const u8;
         let pitch = mapped.RowPitch as usize;
+        if src_base.is_null() || pitch < row_bytes {
+            d3d.context.Unmap(staging, 0);
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
         for y in 0..(height as usize) {
             let src_row = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
             let dst_row = &mut out_rgba[y * row_bytes..(y + 1) * row_bytes];
@@ -603,6 +632,10 @@ pub fn try_readback_staging_to_rgba(
 
         let src_base = mapped.pData as *const u8;
         let pitch = mapped.RowPitch as usize;
+        if src_base.is_null() || pitch < row_bytes {
+            d3d.context.Unmap(staging, 0);
+            return false;
+        }
         for y in 0..(height as usize) {
             let src_row = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
             let dst_row = &mut out_rgba[y * row_bytes..(y + 1) * row_bytes];
@@ -646,6 +679,10 @@ pub fn readback_bgra_tight(
 
         let src_base = mapped.pData as *const u8;
         let pitch = mapped.RowPitch as usize;
+        if src_base.is_null() || pitch < row_bytes {
+            d3d.context.Unmap(staging, 0);
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        }
         for y in 0..(height as usize) {
             let src_row = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
             let dst_row = &mut out_bgra[y * row_bytes..(y + 1) * row_bytes];

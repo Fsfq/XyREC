@@ -62,6 +62,10 @@ class RecordingConfig {
     this.hotkeyPauseVk = 0x79,
     this.hotkeyShotVk = 0x7A,
     this.separateAudioTracks = false,
+    this.regionX = 0,
+    this.regionY = 0,
+    this.regionW = 1280,
+    this.regionH = 720,
   });
 
   final CaptureMode mode;
@@ -102,6 +106,10 @@ class RecordingConfig {
   final int hotkeyPauseVk;
   final int hotkeyShotVk;
   final bool separateAudioTracks;
+  final int regionX;
+  final int regionY;
+  final int regionW;
+  final int regionH;
 
   RecordingConfig copyWith({
     CaptureMode? mode,
@@ -142,6 +150,10 @@ class RecordingConfig {
     int? hotkeyPauseVk,
     int? hotkeyShotVk,
     bool? separateAudioTracks,
+    int? regionX,
+    int? regionY,
+    int? regionW,
+    int? regionH,
   }) {
     return RecordingConfig(
       mode: mode ?? this.mode,
@@ -183,6 +195,10 @@ class RecordingConfig {
       hotkeyPauseVk: hotkeyPauseVk ?? this.hotkeyPauseVk,
       hotkeyShotVk: hotkeyShotVk ?? this.hotkeyShotVk,
       separateAudioTracks: separateAudioTracks ?? this.separateAudioTracks,
+      regionX: regionX ?? this.regionX,
+      regionY: regionY ?? this.regionY,
+      regionW: regionW ?? this.regionW,
+      regionH: regionH ?? this.regionH,
     );
   }
 
@@ -255,6 +271,10 @@ class RecordingConfig {
       hotkeyPauseVk: (j['hotkey_pause_vk'] as num?)?.toInt() ?? 0x79,
       hotkeyShotVk: (j['hotkey_shot_vk'] as num?)?.toInt() ?? 0x7A,
       separateAudioTracks: j['separate_audio_tracks'] as bool? ?? false,
+      regionX: (j['region_x'] as num?)?.toInt() ?? 0,
+      regionY: (j['region_y'] as num?)?.toInt() ?? 0,
+      regionW: (j['region_w'] as num?)?.toInt() ?? 1280,
+      regionH: (j['region_h'] as num?)?.toInt() ?? 720,
     );
   }
 
@@ -319,6 +339,10 @@ class RecordingConfig {
         'hotkey_pause_vk': hotkeyPauseVk,
         'hotkey_shot_vk': hotkeyShotVk,
         'separate_audio_tracks': separateAudioTracks,
+        'region_x': regionX,
+        'region_y': regionY,
+        'region_w': regionW,
+        'region_h': regionH,
       };
 }
 
@@ -668,7 +692,11 @@ class RecXController extends ChangeNotifier {
     if (config.mode == CaptureMode.display &&
         config.targetId == 0 &&
         sources.monitors.isNotEmpty) {
-      updateConfig(config.copyWith(targetId: sources.monitors.first.id),
+      final primary = sources.monitors.firstWhere(
+        (m) => m.isPrimary,
+        orElse: () => sources.monitors.first,
+      );
+      updateConfig(config.copyWith(targetId: primary.id),
           notify: false);
     }
     notifyListeners();
@@ -683,10 +711,10 @@ class RecXController extends ChangeNotifier {
 
   void _syncPollInterval() {
     final int targetMs = miniMode
-        ? 800
+        ? 1000
         : telemetry.isActive
             ? 80
-            : 160;
+            : 250;
     if (_currentPollMs == targetMs && _pollTimer != null) return;
     _currentPollMs = targetMs;
     _pollTimer?.cancel();
@@ -724,7 +752,9 @@ class RecXController extends ChangeNotifier {
       final stateChanged = prev.state != next.state;
       telemetryNotifier.value = next;
 
-      if (prev.state != RecorderState.idle && next.state == RecorderState.idle) {
+      if (prev.state != RecorderState.idle &&
+          prev.state != RecorderState.error &&
+          next.state == RecorderState.idle) {
         refreshRecordings(notify: false);
         final saved = _pendingSavedPath.isNotEmpty
             ? _pendingSavedPath
@@ -738,6 +768,9 @@ class RecXController extends ChangeNotifier {
           shouldNotify = true;
         }
       } else if (stateChanged) {
+        if (next.state == RecorderState.idle) {
+          _pendingSavedPath = '';
+        }
         shouldNotify = true;
       }
 
@@ -753,11 +786,11 @@ class RecXController extends ChangeNotifier {
       _syncPollInterval();
 
       if (next.pendingHotkey == 1) {
-        toggleRecording();
+        Future.microtask(toggleRecording);
       } else if (next.pendingHotkey == 2 && next.isActive) {
-        togglePause();
+        Future.microtask(togglePause);
       } else if (next.pendingHotkey == 3) {
-        takeScreenshot();
+        Future.microtask(takeScreenshot);
       }
     } catch (_) {
       if (shouldNotify) {
@@ -908,7 +941,9 @@ class RecXController extends ChangeNotifier {
       final resp =
           jsonDecode(_bindings.startRecordingJson()) as Map<String, dynamic>;
       if (resp['ok'] == true) {
-        if (config.mode != CaptureMode.audioOnly && !miniMode) {
+        if (config.minimizeOnRecord &&
+            config.mode != CaptureMode.audioOnly &&
+            !miniMode) {
           toggleMiniMode();
         }
       } else {
@@ -953,6 +988,8 @@ class RecXController extends ChangeNotifier {
       previewActive: cur.previewActive,
       previewWidth: cur.previewWidth,
       previewHeight: cur.previewHeight,
+      lastError: cur.lastError,
+      pendingHotkey: cur.pendingHotkey,
     );
     notifyListeners();
     _pollTick();
@@ -966,7 +1003,7 @@ class RecXController extends ChangeNotifier {
         final path = resp['path'] as String? ?? '';
         final name = path.split('\\').last;
         _emitToast('Скриншот (в буфере): $name');
-        refreshRecordings();
+        refreshRecordings(notify: false);
       } else {
         _emitToast(resp['error'] as String? ?? 'Ошибка скриншота');
       }
@@ -1035,6 +1072,7 @@ class RecXController extends ChangeNotifier {
   void dispose() {
     _countdownTimer?.cancel();
     _pollTimer?.cancel();
+    _bindings.shutdown();
     telemetryNotifier.dispose();
     motionSchemeNotifier.dispose();
     super.dispose();

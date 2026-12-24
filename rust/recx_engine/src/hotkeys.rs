@@ -25,12 +25,14 @@ impl HotkeyListener {
     pub fn start_with(rec_vk: u32, pause_vk: u32, shot_vk: u32) -> Self {
         let pending = Arc::new(AtomicI32::new(HK_NONE));
         let thread_id = Arc::new(AtomicU32::new(0));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let p_clone = Arc::clone(&pending);
         let tid_clone = Arc::clone(&thread_id);
 
         thread::spawn(move || unsafe {
             tid_clone.store(GetCurrentThreadId(), Ordering::Release);
+            let _ = ready_tx.send(());
             if rec_vk != 0 {
                 let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_TOGGLE_RECORD, HOT_KEY_MODIFIERS(0), rec_vk);
             }
@@ -42,7 +44,11 @@ impl HotkeyListener {
             }
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            loop {
+                let ret = GetMessageW(&mut msg, None, 0, 0);
+                if ret.0 <= 0 {
+                    break;
+                }
                 if msg.message == WM_HOTKEY {
                     let id = msg.wParam.0 as i32;
                     if id == HK_TOGGLE_RECORD || id == HK_TOGGLE_PAUSE || id == HK_SCREENSHOT {
@@ -56,6 +62,7 @@ impl HotkeyListener {
             let _ = UnregisterHotKey(Some(HWND(std::ptr::null_mut())), HK_SCREENSHOT);
         });
 
+        let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(200));
         Self { pending, thread_id }
     }
 

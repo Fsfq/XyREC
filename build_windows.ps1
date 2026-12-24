@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Continue"
+﻿$ErrorActionPreference = "Stop"
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Dist = Join-Path $Root "dist"
@@ -19,6 +19,9 @@ if (-not (Test-Path "$FlutterEngineRel\flutter_windows.dll")) {
     & flutter precache --windows
 }
 
+if (Test-Path $Dist) {
+    Remove-Item -Recurse -Force $Dist
+}
 New-Item -ItemType Directory -Force -Path $Dist, $DataDir, $BuildTmp | Out-Null
 
 Write-Host "[1/4] Building native Rust engine (recx_engine.dll)..."
@@ -44,6 +47,7 @@ if (Test-Path $AsciiLink) {
     cmd /c rmdir "$AsciiLink" | Out-Null
 }
 cmd /c mklink /J "$AsciiLink" "$Root" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Failed to create ASCII junction at $AsciiLink" }
 
 Push-Location $AsciiLink
 & flutter assemble `

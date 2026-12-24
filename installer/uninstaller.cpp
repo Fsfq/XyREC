@@ -140,14 +140,21 @@ void RunUninstallWorker() {
 
 void ScheduleSelfDelete() {
   if (!g_state || g_state->self_exe.empty() || g_state->install_dir.empty()) return;
-  std::wstring cmd = L"cmd.exe /c ping -n 2 127.0.0.1 >nul & del /f /q \"" +
-                     g_state->self_exe + L"\" & rmdir \"" + g_state->install_dir + L"\"";
+  auto unsafe_for_cmd = [](const std::wstring& s) -> bool {
+    return s.find_first_of(L"\"%^&|<>") != std::wstring::npos;
+  };
+  if (unsafe_for_cmd(g_state->self_exe) || unsafe_for_cmd(g_state->install_dir)) return;
+  wchar_t sys_dir[MAX_PATH]{};
+  if (GetSystemDirectoryW(sys_dir, MAX_PATH) == 0) return;
+  std::wstring cmd_exe = std::wstring(sys_dir) + L"\\cmd.exe";
+  std::wstring cmd = L"\"" + cmd_exe + L"\" /d /s /c \"ping -n 2 127.0.0.1 >nul & del /f /q \"" +
+                     g_state->self_exe + L"\" & rmdir \"" + g_state->install_dir + L"\"\"";
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
   std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
   cmd_buf.push_back(L'\0');
-  if (CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
+  if (CreateProcessW(cmd_exe.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
                      CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -209,8 +216,9 @@ const HitRect* FindHit(int id) {
 }
 
 void BuildAsymRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float rl, float rr) {
-  float dl = std::max(0.5f, rl * 2.0f);
-  float dr = std::max(0.5f, rr * 2.0f);
+  float max_d = std::max(0.5f, std::min(r.Width, r.Height));
+  float dl = std::min(max_d, std::max(0.5f, rl * 2.0f));
+  float dr = std::min(max_d, std::max(0.5f, rr * 2.0f));
   path.Reset();
   path.AddArc(r.X, r.Y, dl, dl, 180, 90);
   path.AddArc(r.X + r.Width - dr, r.Y, dr, dr, 270, 90);
@@ -610,7 +618,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
   UninstallerState state{};
   g_state = &state;
   state.self_exe = GetExePath();
-  state.install_dir = GetDirName(state.self_exe);
+  std::wstring self_dir = GetDirName(state.self_exe);
+  std::wstring reg_dir = ReadRegSz(
+      HKEY_CURRENT_USER,
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XyREC",
+      L"InstallLocation");
+  auto trim_sep = [](std::wstring p) -> std::wstring {
+    while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+    return p;
+  };
+  std::wstring self_dir_norm = trim_sep(self_dir);
+  std::wstring reg_dir_norm = trim_sep(reg_dir);
+  auto is_valid_install_dir = [](const std::wstring& p) -> bool {
+    if (p.size() <= 3) return false;
+    std::wstring exe_check = p + L"\\xyrec.exe";
+    return GetFileAttributesW(exe_check.c_str()) != INVALID_FILE_ATTRIBUTES;
+  };
+  if (!reg_dir_norm.empty() && is_valid_install_dir(reg_dir_norm)) {
+    state.install_dir = reg_dir_norm;
+  } else if (is_valid_install_dir(self_dir_norm)) {
+    state.install_dir = self_dir_norm;
+  } else {
+    MessageBoxW(nullptr, L"Запустите uninstall.exe из папки установки XyREC.", L"XyREC", MB_ICONWARNING);
+    Gdiplus::GdiplusShutdown(gdi_token);
+    CoUninitialize();
+    return 1;
+  }
   state.installed_version = ReadRegSz(
       HKEY_CURRENT_USER,
       L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\XyREC",

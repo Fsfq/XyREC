@@ -119,7 +119,7 @@ class _RecXShellState extends State<_RecXShell> {
             SnackBar(
               content: Text(msg),
               duration: const Duration(seconds: 3),
-              width: 380,
+              margin: const EdgeInsets.all(12),
             ),
           );
       });
@@ -184,30 +184,39 @@ class _RecXShellState extends State<_RecXShell> {
                     child: IndexedStack(
                       index: _selectedIndex,
                       children: [
-                        RepaintBoundary(
-                          child: ListenableBuilder(
-                            listenable: ctrl,
-                            builder: (context, _) =>
-                                StudioScreen(controller: ctrl),
+                        TickerMode(
+                          enabled: _selectedIndex == 0,
+                          child: RepaintBoundary(
+                            child: ListenableBuilder(
+                              listenable: ctrl,
+                              builder: (context, _) =>
+                                  StudioScreen(controller: ctrl),
+                            ),
                           ),
                         ),
-                        RepaintBoundary(
-                          child: _tabVisited[1]
-                              ? ListenableBuilder(
-                                  listenable: ctrl,
-                                  builder: (context, _) =>
-                                      LibraryScreen(controller: ctrl),
-                                )
-                              : const SizedBox.shrink(),
+                        TickerMode(
+                          enabled: _selectedIndex == 1,
+                          child: RepaintBoundary(
+                            child: _tabVisited[1]
+                                ? ListenableBuilder(
+                                    listenable: ctrl,
+                                    builder: (context, _) =>
+                                        LibraryScreen(controller: ctrl),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
                         ),
-                        RepaintBoundary(
-                          child: _tabVisited[2]
-                              ? ListenableBuilder(
-                                  listenable: ctrl,
-                                  builder: (context, _) =>
-                                      SettingsScreen(controller: ctrl),
-                                )
-                              : const SizedBox.shrink(),
+                        TickerMode(
+                          enabled: _selectedIndex == 2,
+                          child: RepaintBoundary(
+                            child: _tabVisited[2]
+                                ? ListenableBuilder(
+                                    listenable: ctrl,
+                                    builder: (context, _) =>
+                                        SettingsScreen(controller: ctrl),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
                         ),
                       ],
                     ),

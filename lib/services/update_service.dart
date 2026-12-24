@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-const String kAppVersion = '0.1.7';
+const String kAppVersion = '0.1.8';
 const String kGithubRepo = 'Fsfq/XyREC';
 
 class UpdateInfo {
@@ -26,7 +26,7 @@ class UpdateService {
 
   static Future<UpdateInfo?> checkLatest() async {
     final uri = Uri.parse('https://api.github.com/repos/$kGithubRepo/releases/latest');
-    final req = await _client.getUrl(uri);
+    final req = await _client.getUrl(uri).timeout(const Duration(seconds: 10));
     req.headers.set(HttpHeaders.userAgentHeader, 'XyREC/$kAppVersion');
     req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
     final resp = await req.close().timeout(const Duration(seconds: 10));
@@ -34,8 +34,13 @@ class UpdateService {
       await resp.drain<void>();
       return null;
     }
-    final body = await resp.transform(utf8.decoder).join();
-    final json = jsonDecode(body) as Map<String, dynamic>;
+    final body = await resp
+        .transform(utf8.decoder)
+        .join()
+        .timeout(const Duration(seconds: 15));
+    final decoded = jsonDecode(body);
+    if (decoded is! Map<String, dynamic>) return null;
+    final json = decoded;
     final tag = (json['tag_name'] as String? ?? '').trim();
     if (tag.isEmpty) return null;
 
@@ -72,7 +77,11 @@ class UpdateService {
     String url, {
     void Function(double progress)? onProgress,
   }) async {
-    final req = await _client.getUrl(Uri.parse(url));
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https') {
+      throw const HttpException('Invalid update URL');
+    }
+    final req = await _client.getUrl(uri).timeout(const Duration(seconds: 15));
     req.headers.set(HttpHeaders.userAgentHeader, 'XyREC/$kAppVersion');
     final resp = await req.close().timeout(const Duration(seconds: 30));
     if (resp.statusCode != 200) {
@@ -81,11 +90,14 @@ class UpdateService {
     }
 
     final total = resp.contentLength;
-    final outFile = File('${Directory.systemTemp.path}\\XyREC_Setup_update.exe');
+    final outFile = File(
+      '${Directory.systemTemp.path}\\XyREC_Setup_${DateTime.now().millisecondsSinceEpoch}.exe',
+    );
     final sink = outFile.openWrite();
     int received = 0;
+    bool ok = false;
     try {
-      await for (final chunk in resp) {
+      await for (final chunk in resp.timeout(const Duration(seconds: 20))) {
         sink.add(chunk);
         received += chunk.length;
         if (total > 0 && onProgress != null) {
@@ -93,8 +105,21 @@ class UpdateService {
         }
       }
       await sink.flush();
+      if (received == 0 || (total > 0 && received != total)) {
+        throw const HttpException('Incomplete download');
+      }
+      ok = true;
     } finally {
-      await sink.close();
+      try {
+        await sink.close();
+      } catch (_) {}
+      if (!ok) {
+        try {
+          if (await outFile.exists()) {
+            await outFile.delete();
+          }
+        } catch (_) {}
+      }
     }
     return outFile;
   }

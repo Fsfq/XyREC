@@ -87,7 +87,7 @@ pub struct AudioEngine {
     system: Arc<SharedAudioTrack>,
     mic: Arc<SharedAudioTrack>,
     mic_ns: Arc<AtomicBool>,
-    ns_state: std::sync::Mutex<MicNsState>,
+    ns_state: Arc<std::sync::Mutex<MicNsState>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -125,19 +125,22 @@ impl AudioEngine {
         let mic = Arc::new(SharedAudioTrack::new(mic_enabled, mic_volume));
         let mut threads = Vec::new();
 
+        let ns_state = Arc::new(std::sync::Mutex::new(MicNsState::default()));
+
         if system_enabled {
             let sf = Arc::clone(&stop_flag);
             let tr = Arc::clone(&system);
             threads.push(thread::spawn(move || {
-                capture_wasapi_loop(eRender, true, system_device_id, sf, tr);
+                capture_wasapi_loop(eRender, true, system_device_id, sf, tr, None);
             }));
         }
 
         if mic_enabled {
             let sf = Arc::clone(&stop_flag);
             let tr = Arc::clone(&mic);
+            let ns_st = Arc::clone(&ns_state);
             threads.push(thread::spawn(move || {
-                capture_wasapi_loop(eCapture, false, mic_device_id, sf, tr);
+                capture_wasapi_loop(eCapture, false, mic_device_id, sf, tr, Some(ns_st));
             }));
         }
 
@@ -146,7 +149,7 @@ impl AudioEngine {
             system,
             mic,
             mic_ns: Arc::new(AtomicBool::new(true)),
-            ns_state: std::sync::Mutex::new(MicNsState::default()),
+            ns_state,
             threads,
         }
     }
@@ -155,6 +158,9 @@ impl AudioEngine {
         self.system.recording.store(active, Ordering::Release);
         self.mic.recording.store(active, Ordering::Release);
         if active {
+            if let Ok(mut st) = self.ns_state.lock() {
+                *st = MicNsState::default();
+            }
             if self.system.enabled.load(Ordering::Relaxed) {
                 self.system.reserve_ring();
             }
@@ -195,27 +201,61 @@ impl AudioEngine {
         let mut has_sys = false;
         let mut has_mic = false;
 
+        let mut sys_take = 0usize;
         if self.system.enabled.load(Ordering::Relaxed) {
             if let Ok(mut q) = self.system.ring.lock() {
-                let take = q.len().min(CHUNK_SAMPLES_20MS);
+                let take = (q.len().min(CHUNK_SAMPLES_20MS)) & !1;
                 if take > 0 {
                     has_sys = true;
-                    for slot in sys_buf.iter_mut().take(take) {
-                        *slot = q.pop_front().unwrap_or(0);
+                    sys_take = take;
+                    let (a, b) = q.as_slices();
+                    let n1 = a.len().min(take);
+                    sys_buf[..n1].copy_from_slice(&a[..n1]);
+                    if n1 < take {
+                        let n2 = take - n1;
+                        sys_buf[n1..take].copy_from_slice(&b[..n2]);
                     }
+                    q.drain(..take);
                 }
             }
         }
+        if has_sys && sys_take < CHUNK_SAMPLES_20MS && sys_take >= 2 {
+            let fade_frames = 96usize.min(CHUNK_FRAMES_20MS - sys_take / 2);
+            let last_l = sys_buf[sys_take - 2] as f32;
+            let last_r = sys_buf[sys_take - 1] as f32;
+            for f in 0..fade_frames {
+                let g = 1.0 - ((f + 1) as f32 / (fade_frames + 1) as f32);
+                sys_buf[sys_take + f * 2] = (last_l * g) as i16;
+                sys_buf[sys_take + f * 2 + 1] = (last_r * g) as i16;
+            }
+        }
 
+        let mut mic_take = 0usize;
         if self.mic.enabled.load(Ordering::Relaxed) {
             if let Ok(mut q) = self.mic.ring.lock() {
-                let take = q.len().min(CHUNK_SAMPLES_20MS);
+                let take = (q.len().min(CHUNK_SAMPLES_20MS)) & !1;
                 if take > 0 {
                     has_mic = true;
-                    for slot in mic_buf.iter_mut().take(take) {
-                        *slot = q.pop_front().unwrap_or(0);
+                    mic_take = take;
+                    let (a, b) = q.as_slices();
+                    let n1 = a.len().min(take);
+                    mic_buf[..n1].copy_from_slice(&a[..n1]);
+                    if n1 < take {
+                        let n2 = take - n1;
+                        mic_buf[n1..take].copy_from_slice(&b[..n2]);
                     }
+                    q.drain(..take);
                 }
+            }
+        }
+        if has_mic && mic_take < CHUNK_SAMPLES_20MS && mic_take >= 2 {
+            let fade_frames = 96usize.min(CHUNK_FRAMES_20MS - mic_take / 2);
+            let last_l = mic_buf[mic_take - 2] as f32;
+            let last_r = mic_buf[mic_take - 1] as f32;
+            for f in 0..fade_frames {
+                let g = 1.0 - ((f + 1) as f32 / (fade_frames + 1) as f32);
+                mic_buf[mic_take + f * 2] = (last_l * g) as i16;
+                mic_buf[mic_take + f * 2 + 1] = (last_r * g) as i16;
             }
         }
 
@@ -327,13 +367,23 @@ extern "system" {
     fn AvRevertMmThreadCharacteristics(avrt_handle: *mut std::ffi::c_void) -> i32;
 }
 
-struct MmcssGuard(*mut std::ffi::c_void);
+pub(crate) struct MmcssGuard(*mut std::ffi::c_void);
 
 impl MmcssGuard {
     fn register_pro_audio() -> Self {
         let name: [u16; 10] = [
             b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16,
             b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+        ];
+        let mut idx = 0u32;
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut idx) };
+        Self(handle)
+    }
+
+    pub(crate) fn register_capture() -> Self {
+        let name: [u16; 8] = [
+            b'C' as u16, b'a' as u16, b'p' as u16, b't' as u16,
+            b'u' as u16, b'r' as u16, b'e' as u16, 0,
         ];
         let mut idx = 0u32;
         let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut idx) };
@@ -357,6 +407,7 @@ fn capture_wasapi_loop(
     device_id: String,
     stop: Arc<AtomicBool>,
     track: Arc<SharedAudioTrack>,
+    ns_state: Option<Arc<std::sync::Mutex<MicNsState>>>,
 ) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -370,6 +421,11 @@ fn capture_wasapi_loop(
         track.set_peak(0.0);
         if stop.load(Ordering::Relaxed) || res.is_ok() {
             break;
+        }
+        if let Some(ref ns_st) = ns_state {
+            if let Ok(mut st) = ns_st.lock() {
+                *st = MicNsState::default();
+            }
         }
         if started.elapsed() >= Duration::from_secs(2) {
             backoff_ms = 250;
@@ -521,7 +577,7 @@ fn run_wasapi_inner(
                         if let Ok(mut q) = track.ring.lock() {
                             if q.len() + scratch.len() > MAX_RING_SAMPLES {
                                 let overflow = (q.len() + scratch.len()) - MAX_RING_SAMPLES;
-                                let drop_n = overflow.min(q.len());
+                                let drop_n = ((overflow + 1) & !1).min(q.len() & !1);
                                 q.drain(..drop_n);
                             }
                             q.extend(scratch.iter().copied());
