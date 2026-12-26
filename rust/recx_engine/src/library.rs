@@ -14,8 +14,28 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED,
 };
+
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        unsafe { Self(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok()) }
+    }
+
+    fn init_mta() -> Self {
+        unsafe { Self(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()) }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::GetSystemInfo;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -212,6 +232,7 @@ fn probe_mf_metadata(path: &Path) -> (u64, u32, u32) {
     if ensure_mf_started().is_err() {
         return (0, 0, 0);
     }
+    let _com = ComGuard::init_mta();
     unsafe {
         let url = HSTRING::from(path.as_os_str());
         let Ok(reader) = MFCreateSourceReaderFromURL(&url, None) else {
@@ -263,6 +284,142 @@ pub fn reveal_in_explorer(path: &str) -> bool {
 
 pub fn delete_file(path: &str) -> bool {
     fs::remove_file(path).is_ok()
+}
+
+fn is_reserved_windows_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn rename_recording(path: &str, new_name: &str) -> Result<String, String> {
+    let src = Path::new(path);
+    if !src.is_file() {
+        return Err("Файл не найден".to_string());
+    }
+    let parent = src
+        .parent()
+        .ok_or_else(|| "Не удалось определить папку файла".to_string())?;
+    let src_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Некорректное имя исходного файла".to_string())?;
+    let orig_ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err("Имя файла не может быть пустым".to_string());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("Недопустимое имя файла".to_string());
+    }
+    if trimmed.ends_with('.') {
+        return Err("Имя файла не может заканчиваться точкой".to_string());
+    }
+    if trimmed.chars().any(|c| {
+        c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return Err("Имя содержит недопустимые символы".to_string());
+    }
+
+    let final_name = if !orig_ext.is_empty() {
+        let suffix = format!(".{}", orig_ext);
+        let has_ext = trimmed.len() >= suffix.len()
+            && trimmed.is_char_boundary(trimmed.len() - suffix.len())
+            && trimmed[trimmed.len() - suffix.len()..].eq_ignore_ascii_case(&suffix);
+        if has_ext {
+            let stem_len = trimmed.len() - suffix.len();
+            let stem = trimmed[..stem_len].trim_end_matches(|c| c == ' ' || c == '.');
+            if stem.is_empty() {
+                return Err("Имя файла не может быть пустым".to_string());
+            }
+            trimmed.to_string()
+        } else {
+            format!("{}.{}", trimmed, orig_ext)
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    if is_reserved_windows_name(&final_name) {
+        return Err("Зарезервированное имя файла Windows".to_string());
+    }
+
+    if final_name == src_name {
+        return Ok(src.to_string_lossy().to_string());
+    }
+
+    let dest = parent.join(&final_name);
+    let case_only_rename = final_name.eq_ignore_ascii_case(src_name);
+    if !case_only_rename && dest.exists() {
+        return Err("Файл с таким именем уже существует".to_string());
+    }
+
+    let old_thumb = if orig_ext.eq_ignore_ascii_case("mp4") {
+        fs::metadata(src).ok().map(|meta| {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let key = fnv1a_64(&format!("{}|{}|{}", path, meta.len(), mtime));
+            let mut thumb_dir = settings_file_path()
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            thumb_dir.push("thumbs");
+            (thumb_dir.join(format!("{:016x}.png", key)), thumb_dir)
+        })
+    } else {
+        None
+    };
+
+    fs::rename(src, &dest).map_err(|e| format!("Не удалось переименовать файл: {}", e))?;
+
+    let dest_str = dest.to_string_lossy().to_string();
+    if let Some((old_thumb_path, thumb_dir)) = old_thumb {
+        if old_thumb_path.exists() {
+            if let Ok(new_meta) = fs::metadata(&dest) {
+                let new_mtime = new_meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let new_key = fnv1a_64(&format!("{}|{}|{}", dest_str, new_meta.len(), new_mtime));
+                let new_thumb_path = thumb_dir.join(format!("{:016x}.png", new_key));
+                if old_thumb_path != new_thumb_path {
+                    let _ = fs::rename(&old_thumb_path, &new_thumb_path);
+                }
+            }
+        }
+    }
+
+    Ok(dest_str)
 }
 
 pub fn pick_folder_dialog(owner_hwnd: i64) -> Option<String> {
@@ -377,12 +534,40 @@ impl CpuMeter {
     }
 }
 
+fn is_win10_2004_or_newer() -> bool {
+    use std::sync::OnceLock;
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| unsafe {
+        #[repr(C)]
+        struct OsVersionInfoW {
+            dw_os_version_info_size: u32,
+            dw_major_version: u32,
+            dw_minor_version: u32,
+            dw_build_number: u32,
+            dw_platform_id: u32,
+            sz_csd_version: [u16; 128],
+        }
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+        }
+        let mut info = std::mem::zeroed::<OsVersionInfoW>();
+        info.dw_os_version_info_size = std::mem::size_of::<OsVersionInfoW>() as u32;
+        if RtlGetVersion(&mut info) == 0 {
+            info.dw_major_version > 10
+                || (info.dw_major_version == 10 && info.dw_build_number >= 19041)
+        } else {
+            false
+        }
+    })
+}
+
 pub fn apply_exclude_from_capture(hwnd_raw: i64, exclude: bool) {
     if hwnd_raw == 0 {
         return;
     }
     let hwnd = HWND(hwnd_raw as isize as *mut _);
-    let affinity = if exclude {
+    let affinity = if exclude && is_win10_2004_or_newer() {
         WDA_EXCLUDEFROMCAPTURE
     } else {
         WDA_NONE
@@ -431,4 +616,275 @@ pub fn window_action(hwnd_raw: i64, action: i32) {
             _ => {}
         }
     }
+}
+
+fn fnv1a_64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+pub fn get_video_thumbnail_png(video_path: &str) -> Result<String, String> {
+    let src = Path::new(video_path);
+    if !src.exists() {
+        return Err("Файл не найден".to_string());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if ext == "png" {
+        return Ok(video_path.to_string());
+    }
+    if ext != "mp4" {
+        return Err("Миниатюра поддерживается только для видео и PNG".to_string());
+    }
+    let meta = fs::metadata(src).map_err(|e| e.to_string())?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = fnv1a_64(&format!("{}|{}|{}", video_path, meta.len(), mtime));
+    let mut thumb_dir = settings_file_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    thumb_dir.push("thumbs");
+    let _ = fs::create_dir_all(&thumb_dir);
+    let out_path = thumb_dir.join(format!("{:016x}.png", key));
+    if out_path.exists() {
+        return Ok(out_path.to_string_lossy().to_string());
+    }
+
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+    };
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+        IWICImagingFactory, WICBitmapEncoderNoCache,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
+        SIIGBF_THUMBNAILONLY,
+    };
+
+    unsafe {
+        let _com = ComGuard::init_sta();
+        let wide = HSTRING::from(src.as_os_str());
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&wide, None).map_err(|e| e.to_string())?;
+        let hbmp: HBITMAP = factory
+            .GetImage(
+                SIZE { cx: 320, cy: 180 },
+                SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let mut bmp = BITMAP::default();
+        let obj_bytes = GetObjectW(
+            HGDIOBJ(hbmp.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut BITMAP as *mut _),
+        );
+        if obj_bytes == 0 || bmp.bmWidth <= 0 || bmp.bmHeight <= 0 {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+            return Err("Не удалось получить размеры миниатюры".to_string());
+        }
+        let tw = bmp.bmWidth as u32;
+        let th = bmp.bmHeight as u32;
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = tw as i32;
+        bmi.bmiHeader.biHeight = -(th as i32);
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+
+        let stride = tw * 4;
+        let mut bgra = vec![0u8; (stride as usize) * (th as usize)];
+        let hdc = GetDC(None);
+        let lines = GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            th,
+            Some(bgra.as_mut_ptr() as *mut _),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(None, hdc);
+        let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        if lines == 0 {
+            return Err("Не удалось извлечь кадр".to_string());
+        }
+
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+        let stream = wic.CreateStream().map_err(|e| e.to_string())?;
+        let out_h = HSTRING::from(out_path.as_os_str());
+        stream
+            .InitializeFromFilename(&out_h, windows::Win32::Foundation::GENERIC_WRITE.0)
+            .map_err(|e| e.to_string())?;
+        let encoder = wic
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .map_err(|e| e.to_string())?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| e.to_string())?;
+        let mut frame = None;
+        let mut props = None;
+        encoder
+            .CreateNewFrame(&mut frame, &mut props)
+            .map_err(|e| e.to_string())?;
+        let frame = frame.ok_or_else(|| "WIC frame error".to_string())?;
+        frame.Initialize(None).map_err(|e| e.to_string())?;
+        frame.SetSize(tw, th).map_err(|e| e.to_string())?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt).map_err(|e| e.to_string())?;
+        frame
+            .WritePixels(th, stride, &bgra)
+            .map_err(|e| e.to_string())?;
+        frame.Commit().map_err(|e| e.to_string())?;
+        encoder.Commit().map_err(|e| e.to_string())?;
+    }
+    Ok(out_path.to_string_lossy().to_string())
+}
+
+pub fn save_rgba_png(rgba: &[u8], width: u32, height: u32, out_path: &str) -> Result<String, String> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+        IWICImagingFactory, WICBitmapEncoderNoCache,
+    };
+
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "Переполнение размера кадра".to_string())?;
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return Err("Нет активного кадра".to_string());
+    }
+    let mut bgra = Vec::with_capacity(expected);
+    for px in rgba[..expected].chunks_exact(4) {
+        bgra.push(px[2]);
+        bgra.push(px[1]);
+        bgra.push(px[0]);
+        bgra.push(255);
+    }
+    unsafe {
+        let _com = ComGuard::init_mta();
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| e.to_string())?;
+        let stream = wic.CreateStream().map_err(|e| e.to_string())?;
+        let out_h = HSTRING::from(out_path);
+        stream
+            .InitializeFromFilename(&out_h, windows::Win32::Foundation::GENERIC_WRITE.0)
+            .map_err(|e| e.to_string())?;
+        let encoder = wic
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .map_err(|e| e.to_string())?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| e.to_string())?;
+        let mut frame = None;
+        let mut props = None;
+        encoder
+            .CreateNewFrame(&mut frame, &mut props)
+            .map_err(|e| e.to_string())?;
+        let frame = frame.ok_or_else(|| "WIC frame error".to_string())?;
+        frame.Initialize(None).map_err(|e| e.to_string())?;
+        frame.SetSize(width, height).map_err(|e| e.to_string())?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt).map_err(|e| e.to_string())?;
+        frame
+            .WritePixels(height, width * 4, &bgra)
+            .map_err(|e| e.to_string())?;
+        frame.Commit().map_err(|e| e.to_string())?;
+        encoder.Commit().map_err(|e| e.to_string())?;
+    }
+    Ok(out_path.to_string())
+}
+
+pub fn copy_file_to_clipboard(path: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    };
+    use windows::Win32::System::Ole::CF_HDROP;
+
+    if !Path::new(path).exists() {
+        return Err("Файл не найден".to_string());
+    }
+
+    #[repr(C)]
+    struct DropFiles {
+        p_files: u32,
+        pt_x: i32,
+        pt_y: i32,
+        f_nc: i32,
+        f_wide: i32,
+    }
+
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0);
+    wide.push(0);
+    let header_size = std::mem::size_of::<DropFiles>();
+    let bytes_len = header_size + wide.len() * 2;
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return Err("Не удалось открыть буфер обмена".to_string());
+        }
+        if EmptyClipboard().is_err() {
+            let _ = CloseClipboard();
+            return Err("Не удалось очистить буфер обмена".to_string());
+        }
+        let hmem: HGLOBAL = match GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes_len) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = CloseClipboard();
+                return Err(e.to_string());
+            }
+        };
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
+            let _ = CloseClipboard();
+            return Err("Ошибка выделения памяти".to_string());
+        }
+        let hdr = DropFiles {
+            p_files: header_size as u32,
+            pt_x: 0,
+            pt_y: 0,
+            f_nc: 0,
+            f_wide: 1,
+        };
+        std::ptr::copy_nonoverlapping(&hdr as *const DropFiles as *const u8, ptr, header_size);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr() as *const u8,
+            ptr.add(header_size),
+            wide.len() * 2,
+        );
+        let _ = GlobalUnlock(hmem);
+        let res = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hmem.0)));
+        let _ = CloseClipboard();
+        if res.is_err() {
+            let _ = GlobalFree(Some(hmem));
+            return Err("Не удалось записать в буфер обмена".to_string());
+        }
+    }
+    Ok(())
 }

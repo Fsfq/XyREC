@@ -43,7 +43,7 @@ class RecordingConfig {
     this.audioBitrateKbps = 192,
     this.audioOnlyFormat = AudioOnlyFormat.m4a,
     this.outputDir = '',
-    this.ecoPreviewDuringRecord = true,
+    this.ecoPreviewDuringRecord = false,
     this.themeSeed = 0xFF6750A4,
     this.darkMode = true,
     this.expressiveMotion = true,
@@ -66,6 +66,10 @@ class RecordingConfig {
     this.regionY = 0,
     this.regionW = 1280,
     this.regionH = 720,
+    this.experimentalMicroFmp4 = false,
+    this.replayMode = false,
+    this.replayBufferSec = 70,
+    this.hotkeyReplayVk = 0x77,
   });
 
   final CaptureMode mode;
@@ -110,6 +114,10 @@ class RecordingConfig {
   final int regionY;
   final int regionW;
   final int regionH;
+  final bool experimentalMicroFmp4;
+  final bool replayMode;
+  final int replayBufferSec;
+  final int hotkeyReplayVk;
 
   RecordingConfig copyWith({
     CaptureMode? mode,
@@ -154,6 +162,10 @@ class RecordingConfig {
     int? regionY,
     int? regionW,
     int? regionH,
+    bool? experimentalMicroFmp4,
+    bool? replayMode,
+    int? replayBufferSec,
+    int? hotkeyReplayVk,
   }) {
     return RecordingConfig(
       mode: mode ?? this.mode,
@@ -199,6 +211,11 @@ class RecordingConfig {
       regionY: regionY ?? this.regionY,
       regionW: regionW ?? this.regionW,
       regionH: regionH ?? this.regionH,
+      experimentalMicroFmp4:
+          experimentalMicroFmp4 ?? this.experimentalMicroFmp4,
+      replayMode: replayMode ?? this.replayMode,
+      replayBufferSec: replayBufferSec ?? this.replayBufferSec,
+      hotkeyReplayVk: hotkeyReplayVk ?? this.hotkeyReplayVk,
     );
   }
 
@@ -238,10 +255,10 @@ class RecordingConfig {
           ? AudioOnlyFormat.wav
           : AudioOnlyFormat.m4a,
       outputDir: j['output_dir'] as String? ?? '',
-      ecoPreviewDuringRecord: j['eco_preview_during_record'] as bool? ?? true,
+      ecoPreviewDuringRecord: j['eco_preview_during_record'] as bool? ?? false,
       themeSeed: (j['theme_seed'] as num?)?.toInt() ?? 0xFF6750A4,
       darkMode: j['dark_mode'] as bool? ?? true,
-      expressiveMotion: j['expressive_motion'] as bool? ?? true,
+      expressiveMotion: true,
       minimizeOnRecord: j['minimize_on_record'] as bool? ?? false,
       excludeFromCapture: j['exclude_from_capture'] as bool? ?? true,
       gpuIndex: (j['gpu_index'] as num?)?.toInt() ?? -1,
@@ -275,6 +292,10 @@ class RecordingConfig {
       regionY: (j['region_y'] as num?)?.toInt() ?? 0,
       regionW: (j['region_w'] as num?)?.toInt() ?? 1280,
       regionH: (j['region_h'] as num?)?.toInt() ?? 720,
+      experimentalMicroFmp4: j['experimental_micro_fmp4'] == true,
+      replayMode: j['replay_mode'] == true,
+      replayBufferSec: (j['replay_buffer_sec'] as num?)?.toInt() ?? 70,
+      hotkeyReplayVk: (j['hotkey_replay_vk'] as num?)?.toInt() ?? 0x77,
     );
   }
 
@@ -343,6 +364,10 @@ class RecordingConfig {
         'region_y': regionY,
         'region_w': regionW,
         'region_h': regionH,
+        'experimental_micro_fmp4': experimentalMicroFmp4,
+        'replay_mode': replayMode,
+        'replay_buffer_sec': replayBufferSec,
+        'hotkey_replay_vk': hotkeyReplayVk,
       };
 }
 
@@ -670,9 +695,7 @@ class RecXController extends ChangeNotifier {
   int countdownRemaining = 0;
   Timer? _countdownTimer;
 
-  Md3eMotionScheme get motionScheme => config.expressiveMotion
-      ? Md3eMotionScheme.expressive
-      : Md3eMotionScheme.standard;
+  Md3eMotionScheme get motionScheme => Md3eMotionScheme.expressive;
 
   int get toastCounter => _toastCounter;
 
@@ -760,7 +783,7 @@ class RecXController extends ChangeNotifier {
             ? _pendingSavedPath
             : next.outputPath;
         _pendingSavedPath = '';
-        if (saved.isNotEmpty && next.lastError.isEmpty) {
+        if (saved.isNotEmpty && next.lastError.isEmpty && !config.replayMode) {
           final name = saved.split('\\').last;
           _emitToast('Сохранено: $name');
           toasted = true;
@@ -791,6 +814,8 @@ class RecXController extends ChangeNotifier {
         Future.microtask(togglePause);
       } else if (next.pendingHotkey == 3) {
         Future.microtask(takeScreenshot);
+      } else if (next.pendingHotkey == 4 && next.isActive) {
+        Future.microtask(saveReplay);
       }
     } catch (_) {
       if (shouldNotify) {
@@ -868,24 +893,32 @@ class RecXController extends ChangeNotifier {
     }
   }
 
-  void setMode(CaptureMode mode) {
+  void setMode(CaptureMode mode, {bool? replayMode}) {
     int targetId = config.targetId;
-    if (mode == CaptureMode.display) {
-      if (sources.monitors.isNotEmpty) {
-        targetId = sources.monitors
-            .firstWhere(
-              (m) => m.isPrimary,
-              orElse: () => sources.monitors.first,
-            )
-            .id;
-      } else {
-        targetId = 0;
+    if (config.mode != mode) {
+      if (mode == CaptureMode.display) {
+        if (sources.monitors.isNotEmpty) {
+          targetId = sources.monitors
+              .firstWhere(
+                (m) => m.isPrimary,
+                orElse: () => sources.monitors.first,
+              )
+              .id;
+        } else {
+          targetId = 0;
+        }
+      } else if (mode == CaptureMode.window) {
+        refreshSources(notify: false);
+        targetId = sources.windows.isNotEmpty ? sources.windows.first.id : 0;
       }
-    } else if (mode == CaptureMode.window) {
-      refreshSources(notify: false);
-      targetId = sources.windows.isNotEmpty ? sources.windows.first.id : 0;
     }
-    updateConfig(config.copyWith(mode: mode, targetId: targetId));
+    updateConfig(
+      config.copyWith(
+        mode: mode,
+        targetId: targetId,
+        replayMode: replayMode ?? config.replayMode,
+      ),
+    );
   }
 
   void toggleRecording() {
@@ -995,6 +1028,98 @@ class RecXController extends ChangeNotifier {
     _pollTick();
   }
 
+  String getThumbnailPath(String path) => _bindings.getThumbnailPath(path);
+
+  bool playerOpen(String path) {
+    _bindings.setPreviewEnabled(false);
+    return _bindings.playerOpen(path);
+  }
+
+  bool playerTogglePause() => _bindings.playerTogglePause();
+  void playerSeek(int posMs) => _bindings.playerSeek(posMs);
+  bool playerSetMuted(bool muted) => _bindings.playerSetMuted(muted);
+  double playerSetSpeed(double speed) => _bindings.playerSetSpeed(speed);
+
+  void playerStepFrame() => _bindings.playerStepFrame();
+
+  void playerSnapshotPng() {
+    final dir = config.outputDir;
+    if (dir.isEmpty) {
+      _emitToast('Папка сохранения не выбрана');
+      return;
+    }
+    try {
+      final resp =
+          jsonDecode(_bindings.playerSnapshotPngJson(dir)) as Map<String, dynamic>;
+      if (resp['ok'] == true) {
+        _emitToast('Кадр сохранён (PNG)');
+        refreshRecordings(notify: true);
+      } else {
+        _emitToast(resp['error'] as String? ?? 'Не удалось сохранить кадр');
+      }
+    } catch (_) {
+      _emitToast('Не удалось сохранить кадр');
+    }
+  }
+
+  void copyFileToClipboard(String path) {
+    if (_bindings.copyFileToClipboard(path)) {
+      _emitToast('Файл скопирован в буфер');
+    } else {
+      _emitToast('Не удалось скопировать файл');
+    }
+  }
+
+  void playerStop() {
+    _bindings.playerStop();
+    _bindings.setPreviewEnabled(previewEnabled && _activeTabIndex == 0);
+  }
+
+  Map<String, dynamic> playerState() {
+    try {
+      return jsonDecode(_bindings.playerStateJson()) as Map<String, dynamic>;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  void trimRecording(RecordingEntry entry, int startMs, int endMs) {
+    try {
+      final resp = jsonDecode(
+              _bindings.trimRecordingJson(entry.path, startMs, endMs))
+          as Map<String, dynamic>;
+      if (resp['ok'] == true) {
+        final path = resp['path'] as String? ?? '';
+        final name = path.split('\\').last;
+        _emitToast('Обрезано: $name');
+        refreshRecordings(notify: false);
+      } else {
+        _emitToast(resp['error'] as String? ?? 'Ошибка обрезки');
+      }
+    } catch (e) {
+      debugPrint('RecXController.trimRecording error: $e');
+      _emitToast('Ошибка обрезки');
+    }
+  }
+
+  void saveReplay() {
+    try {
+      final resp =
+          jsonDecode(_bindings.saveReplayJson()) as Map<String, dynamic>;
+      if (resp['ok'] == true) {
+        final path = resp['path'] as String? ?? '';
+        final name = path.split('\\').last;
+        _emitToast('Момент сохранён: $name');
+        refreshRecordings(notify: false);
+      } else {
+        _emitToast(resp['error'] as String? ?? 'Ошибка сохранения момента');
+      }
+    } catch (e) {
+      debugPrint('RecXController.saveReplay error: $e');
+      _emitToast('Ошибка сохранения момента');
+    }
+  }
+
   void takeScreenshot() {
     try {
       final resp =
@@ -1039,11 +1164,32 @@ class RecXController extends ChangeNotifier {
     }
   }
 
+  String? renameRecording(RecordingEntry entry, String newName) {
+    try {
+      final resp =
+          jsonDecode(_bindings.renameRecordingJson(entry.path, newName))
+              as Map<String, dynamic>;
+      if (resp['ok'] == true) {
+        final newPath = resp['path'] as String? ?? '';
+        final name = newPath.isNotEmpty ? newPath.split('\\').last : newName;
+        _emitToast('Переименовано: $name');
+        refreshRecordings(notify: false);
+        return newPath.isNotEmpty ? newPath : null;
+      } else {
+        _emitToast(resp['error'] as String? ?? 'Ошибка переименования');
+        return null;
+      }
+    } catch (e) {
+      debugPrint('RecXController.renameRecording error: $e');
+      _emitToast('Ошибка переименования');
+      return null;
+    }
+  }
+
   void deleteRecording(RecordingEntry entry) {
     if (_bindings.deleteRecording(entry.path)) {
       refreshRecordings(notify: false);
       _emitToast('Удалено: ${entry.filename}');
-      notifyListeners();
     } else {
       _emitToast('Не удалось удалить: ${entry.filename}');
     }

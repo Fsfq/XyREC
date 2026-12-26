@@ -26,6 +26,24 @@ typedef _I32ToVoidDart = void Function(int);
 typedef _I32ToI32Native = ffi.Int32 Function(ffi.Int32);
 typedef _I32ToI32Dart = int Function(int);
 
+typedef _TrimNative = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<Utf8>, ffi.Uint64, ffi.Uint64);
+typedef _TrimDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>, int, int);
+
+typedef _StrToStrNative = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>);
+typedef _StrToStrDart = ffi.Pointer<Utf8> Function(ffi.Pointer<Utf8>);
+
+typedef _U64ToVoidNative = ffi.Void Function(ffi.Uint64);
+typedef _U64ToVoidDart = void Function(int);
+
+typedef _F32ToF32Native = ffi.Float Function(ffi.Float);
+typedef _F32ToF32Dart = double Function(double);
+
+typedef _StrStrToStrNative = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+typedef _StrStrToStrDart = ffi.Pointer<Utf8> Function(
+    ffi.Pointer<Utf8>, ffi.Pointer<Utf8>);
+
 class RecXBindings {
   RecXBindings._(this._lib) {
     _init = _lib.lookupFunction<_InitNative, _InitDart>('recx_init');
@@ -52,6 +70,34 @@ class RecXBindings {
         .lookupFunction<_GetStrNative, _GetStrDart>('recx_stop_recording');
     _takeScreenshot = _lib
         .lookupFunction<_GetStrNative, _GetStrDart>('recx_take_screenshot');
+    _saveReplay =
+        _lib.lookupFunction<_GetStrNative, _GetStrDart>('recx_save_replay');
+    _trimRecording =
+        _lib.lookupFunction<_TrimNative, _TrimDart>('recx_trim_recording');
+    _getThumbnailPath = _lib.lookupFunction<_StrToStrNative, _StrToStrDart>(
+        'recx_get_thumbnail_path');
+    _playerOpen =
+        _lib.lookupFunction<_StrToI32Native, _StrToI32Dart>('recx_player_open');
+    _playerTogglePause = _lib
+        .lookupFunction<_InitNative, _InitDart>('recx_player_toggle_pause');
+    _playerSeek =
+        _lib.lookupFunction<_U64ToVoidNative, _U64ToVoidDart>('recx_player_seek');
+    _playerStepFrame = _lib
+        .lookupFunction<_VoidNative, _VoidDart>('recx_player_step_frame');
+    _playerSnapshotPng = _lib.lookupFunction<_StrToStrNative, _StrToStrDart>(
+        'recx_player_snapshot_png');
+    _copyFileToClipboard = _lib.lookupFunction<_StrToI32Native, _StrToI32Dart>(
+        'recx_copy_file_to_clipboard');
+    _playerStop =
+        _lib.lookupFunction<_VoidNative, _VoidDart>('recx_player_stop');
+    _playerStateJson = _lib
+        .lookupFunction<_GetStrNative, _GetStrDart>('recx_player_state_json');
+    _playerSetMuted = _lib
+        .lookupFunction<_I32ToI32Native, _I32ToI32Dart>('recx_player_set_muted');
+    _playerSetSpeed = _lib
+        .lookupFunction<_F32ToF32Native, _F32ToF32Dart>('recx_player_set_speed');
+    _renameRecording = _lib.lookupFunction<_StrStrToStrNative,
+        _StrStrToStrDart>('recx_rename_recording');
     _getTelemetryJson = _lib
         .lookupFunction<_GetStrNative, _GetStrDart>('recx_get_telemetry_json');
     _listRecordingsJson = _lib.lookupFunction<_GetStrNative, _GetStrDart>(
@@ -114,6 +160,20 @@ class RecXBindings {
   late final _I32ToI32Dart _pauseRecording;
   late final _GetStrDart _stopRecording;
   late final _GetStrDart _takeScreenshot;
+  late final _GetStrDart _saveReplay;
+  late final _TrimDart _trimRecording;
+  late final _StrToStrDart _getThumbnailPath;
+  late final _StrToI32Dart _playerOpen;
+  late final _InitDart _playerTogglePause;
+  late final _U64ToVoidDart _playerSeek;
+  late final _VoidDart _playerStepFrame;
+  late final _StrToStrDart _playerSnapshotPng;
+  late final _StrToI32Dart _copyFileToClipboard;
+  late final _VoidDart _playerStop;
+  late final _GetStrDart _playerStateJson;
+  late final _I32ToI32Dart _playerSetMuted;
+  late final _F32ToF32Dart _playerSetSpeed;
+  late final _StrStrToStrDart _renameRecording;
   late final _GetStrDart _getTelemetryJson;
   late final _GetStrDart _listRecordingsJson;
   late final _StrToI32Dart _openPath;
@@ -156,6 +216,53 @@ class RecXBindings {
   bool pauseRecording(bool paused) => _pauseRecording(paused ? 1 : 0) != 0;
   String stopRecording() => _takeString(_stopRecording());
   String takeScreenshotJson() => _takeString(_takeScreenshot());
+  String saveReplayJson() => _takeString(_saveReplay());
+  String trimRecordingJson(String path, int startMs, int endMs) {
+    final ptr = path.toNativeUtf8();
+    try {
+      return _takeString(_trimRecording(ptr, startMs, endMs));
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  String getThumbnailPath(String path) {
+    final ptr = path.toNativeUtf8();
+    try {
+      return _takeString(_getThumbnailPath(ptr));
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  bool playerOpen(String path) => _passString(path, _playerOpen) != 0;
+  bool playerTogglePause() => _playerTogglePause() != 0;
+  void playerSeek(int posMs) => _playerSeek(posMs);
+  void playerStepFrame() => _playerStepFrame();
+  String playerSnapshotPngJson(String outDir) {
+    final ptr = outDir.toNativeUtf8();
+    try {
+      return _takeString(_playerSnapshotPng(ptr));
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+  bool copyFileToClipboard(String path) =>
+      _passString(path, _copyFileToClipboard) != 0;
+  void playerStop() => _playerStop();
+  String playerStateJson() => _takeString(_playerStateJson());
+  bool playerSetMuted(bool muted) => _playerSetMuted(muted ? 1 : 0) != 0;
+  double playerSetSpeed(double speed) => _playerSetSpeed(speed);
+  String renameRecordingJson(String path, String newName) {
+    final pathPtr = path.toNativeUtf8();
+    final namePtr = newName.toNativeUtf8();
+    try {
+      return _takeString(_renameRecording(pathPtr, namePtr));
+    } finally {
+      malloc.free(pathPtr);
+      malloc.free(namePtr);
+    }
+  }
   String getTelemetryJson() => _takeString(_getTelemetryJson());
   String listRecordingsJson() => _takeString(_listRecordingsJson());
   bool openPath(String path) => _passString(path, _openPath) != 0;

@@ -6,10 +6,39 @@ $DataDir = Join-Path $Dist "data"
 $BuildTmp = Join-Path $env:LOCALAPPDATA "recx_build_tmp"
 $CargoTarget = Join-Path $env:LOCALAPPDATA "recx_cargo_target"
 
-$WinLibsBin = "C:\Users\ezik0\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin"
-$LlvmMinGwBin = "C:\Users\ezik0\AppData\Local\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\llvm-mingw-20261020-ucrt-x86_64\bin"
-$FlutterEngineRel = "C:\flutter\bin\cache\artifacts\engine\windows-x64-release"
-$FlutterEngineBase = "C:\flutter\bin\cache\artifacts\engine\windows-x64"
+function Find-ToolchainBin($EnvOverride, $ExeName, $WinGetPattern, $SubPath) {
+    if ($EnvOverride -and (Test-Path (Join-Path $EnvOverride $ExeName))) { return $EnvOverride }
+    $cmd = Get-Command $ExeName -ErrorAction SilentlyContinue
+    if ($cmd) { return (Split-Path -Parent $cmd.Source) }
+    $pkgRoot = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
+    if (Test-Path $pkgRoot) {
+        $match = Get-ChildItem -Path $pkgRoot -Directory -Filter $WinGetPattern -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending |
+            ForEach-Object { Join-Path $_.FullName $SubPath } |
+            Where-Object { Test-Path (Join-Path $_ $ExeName) } |
+            Select-Object -First 1
+        if ($match) { return $match }
+    }
+    return $null
+}
+
+$WinLibsBin = Find-ToolchainBin $env:WINLIBS_BIN "gcc.exe" "BrechtSanders.WinLibs*" "mingw64\bin"
+$LlvmMinGwBin = Find-ToolchainBin $env:LLVM_MINGW_BIN "clang++.exe" "MartinStorsjo.LLVM-MinGW*" "bin"
+if (-not $LlvmMinGwBin) {
+    $pkgRoot = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
+    $match = Get-ChildItem -Path $pkgRoot -Directory -Filter "MartinStorsjo.LLVM-MinGW*" -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-ChildItem -Path $_.FullName -Directory -Filter "llvm-mingw-*" -ErrorAction SilentlyContinue } |
+        ForEach-Object { Join-Path $_.FullName "bin" } |
+        Where-Object { Test-Path (Join-Path $_ "clang++.exe") } |
+        Select-Object -First 1
+    if ($match) { $LlvmMinGwBin = $match }
+}
+if (-not $WinLibsBin) { throw "WinLibs mingw64\bin not found (set WINLIBS_BIN or add gcc to PATH)" }
+if (-not $LlvmMinGwBin) { throw "LLVM-MinGW bin not found (set LLVM_MINGW_BIN or add clang++ to PATH)" }
+
+$FlutterRoot = Split-Path -Parent (Split-Path -Parent (Get-Command flutter -ErrorAction Stop).Source)
+$FlutterEngineRel = Join-Path $FlutterRoot "bin\cache\artifacts\engine\windows-x64-release"
+$FlutterEngineBase = Join-Path $FlutterRoot "bin\cache\artifacts\engine\windows-x64"
 
 if (-not (Test-Path "$LlvmMinGwBin\clang++.exe")) {
     throw "LLVM-MinGW clang++ not found at $LlvmMinGwBin"
@@ -19,26 +48,50 @@ if (-not (Test-Path "$FlutterEngineRel\flutter_windows.dll")) {
     & flutter precache --windows
 }
 
-if (Test-Path $Dist) {
-    Remove-Item -Recurse -Force $Dist
-}
-New-Item -ItemType Directory -Force -Path $Dist, $DataDir, $BuildTmp | Out-Null
+New-Item -ItemType Directory -Force -Path $BuildTmp | Out-Null
 
 Write-Host "[1/4] Building native Rust engine (recx_engine.dll)..."
 $origPath = $env:PATH
-$env:PATH = "$WinLibsBin;$origPath"
-$env:CARGO_TARGET_DIR = $CargoTarget
-$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = "$LlvmMinGwBin\x86_64-w64-mingw32-clang.exe"
+try {
+    $env:PATH = "$WinLibsBin;$origPath"
+    $env:CARGO_TARGET_DIR = $CargoTarget
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER = "$LlvmMinGwBin\x86_64-w64-mingw32-clang.exe"
 
-Push-Location (Join-Path $Root "rust\recx_engine")
-& cargo build --release --target x86_64-pc-windows-gnullvm
-if ($LASTEXITCODE -ne 0) { throw "Rust build failed" }
-Pop-Location
+    Push-Location (Join-Path $Root "rust\recx_engine")
+    try {
+        $gnuCargo = "$env:USERPROFILE\.rustup\toolchains\nightly-x86_64-pc-windows-gnu\bin\cargo.exe"
+        $gnuRustc = "$env:USERPROFILE\.rustup\toolchains\nightly-x86_64-pc-windows-gnu\bin\rustc.exe"
+        $msvcCargo = "$env:USERPROFILE\.rustup\toolchains\nightly-x86_64-pc-windows-msvc\bin\cargo.exe"
+        if (Test-Path $gnuCargo) {
+            & $gnuCargo build --release --target x86_64-pc-windows-gnullvm
+        } else {
+            & cargo build --release --target x86_64-pc-windows-gnullvm
+        }
+        if ($LASTEXITCODE -ne 0 -and (Test-Path $msvcCargo) -and (Test-Path $gnuRustc)) {
+            Write-Host "  (fallback: msvc cargo + gnu rustc)"
+            $env:RUSTC = $gnuRustc
+            & $msvcCargo build --release --target x86_64-pc-windows-gnullvm
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Rust build failed" }
+    } finally {
+        Pop-Location
+    }
+} finally {
+    $env:PATH = $origPath
+    Remove-Item Env:RUSTC -ErrorAction SilentlyContinue
+}
 
+if (Test-Path $Dist) {
+    Remove-Item -Recurse -Force $Dist
+}
+New-Item -ItemType Directory -Force -Path $Dist, $DataDir | Out-Null
 Copy-Item -Force "$CargoTarget\x86_64-pc-windows-gnullvm\release\recx_engine.dll" "$Dist\recx_engine.dll"
 
 Write-Host "[2/4] Assembling Flutter AOT release bundle (app.so + flutter_assets)..."
 $AssembleOut = Join-Path $BuildTmp "flutter_out"
+if (Test-Path $AssembleOut) {
+    Remove-Item -Recurse -Force $AssembleOut
+}
 New-Item -ItemType Directory -Force -Path $AssembleOut | Out-Null
 
 # ASCII-линк
@@ -55,7 +108,7 @@ Push-Location $AsciiLink
     "-dTargetPlatform=windows-x64" `
     "-dTargetFile=lib/main.dart" `
     "-dBuildMode=release" `
-    "-dTreeShakeIcons=true" `
+    "-dTreeShakeIcons=false" `
     release_bundle_windows-x64_assets
 $assembleExit = $LASTEXITCODE
 Pop-Location

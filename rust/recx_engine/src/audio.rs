@@ -347,6 +347,65 @@ impl AudioEngine {
         }
     }
 
+    pub fn mix_split_20ms(
+        &self,
+        sys_out: &mut [i16; CHUNK_SAMPLES_20MS],
+        mic_out: &mut [i16; CHUNK_SAMPLES_20MS],
+    ) {
+        sys_out.fill(0);
+        mic_out.fill(0);
+        let sys_vol = self.system.volume();
+        let mic_vol = self.mic.volume();
+
+        let mut sys_buf = [0i16; CHUNK_SAMPLES_20MS];
+        let mut mic_buf = [0i16; CHUNK_SAMPLES_20MS];
+        let has_sys = read_track_20ms(&self.system, &mut sys_buf);
+        let has_mic = read_track_20ms(&self.mic, &mut mic_buf);
+
+        if has_sys {
+            for frame in 0..CHUNK_FRAMES_20MS {
+                let idx = frame * 2;
+                let s_l = (sys_buf[idx] as f32 / 32768.0) * sys_vol;
+                let s_r = (sys_buf[idx + 1] as f32 / 32768.0) * sys_vol;
+                let (o_l, o_r) = soft_limit_i16(s_l, s_r);
+                sys_out[idx] = o_l;
+                sys_out[idx + 1] = o_r;
+            }
+        }
+
+        if has_mic {
+            let ns_enabled = self.mic_ns.load(Ordering::Relaxed);
+            let mut ns = if ns_enabled {
+                self.ns_state.lock().ok()
+            } else {
+                None
+            };
+
+            let mut mic_hp = [0.0f32; CHUNK_SAMPLES_20MS];
+            let mut target_gain = 1.0f32;
+            if let Some(ref mut st) = ns {
+                target_gain = update_mic_ns_chunk(st, &mic_buf, mic_vol, &mut mic_hp);
+            }
+
+            for frame in 0..CHUNK_FRAMES_20MS {
+                let idx = frame * 2;
+                let (m_l, m_r) = if let Some(ref mut st) = ns {
+                    let coef = if target_gain > st.gain { 0.08 } else { 0.004 };
+                    st.gain += (target_gain - st.gain) * coef;
+                    (mic_hp[idx] * st.gain, mic_hp[idx + 1] * st.gain)
+                } else {
+                    (
+                        (mic_buf[idx] as f32 / 32768.0) * mic_vol,
+                        (mic_buf[idx + 1] as f32 / 32768.0) * mic_vol,
+                    )
+                };
+                let (o_l, o_r) = soft_limit_i16(m_l, m_r);
+                mic_out[idx] = o_l;
+                mic_out[idx + 1] = o_r;
+            }
+        }
+    }
+
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
         for handle in self.threads.drain(..) {
@@ -359,6 +418,95 @@ impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn read_track_20ms(track: &SharedAudioTrack, buf: &mut [i16; CHUNK_SAMPLES_20MS]) -> bool {
+    let mut has_data = false;
+    let mut taken = 0usize;
+    if track.enabled.load(Ordering::Relaxed) {
+        if let Ok(mut q) = track.ring.lock() {
+            let take = (q.len().min(CHUNK_SAMPLES_20MS)) & !1;
+            if take > 0 {
+                has_data = true;
+                taken = take;
+                let (a, b) = q.as_slices();
+                let n1 = a.len().min(take);
+                buf[..n1].copy_from_slice(&a[..n1]);
+                if n1 < take {
+                    let n2 = take - n1;
+                    buf[n1..take].copy_from_slice(&b[..n2]);
+                }
+                q.drain(..take);
+            }
+        }
+    }
+    if has_data && taken < CHUNK_SAMPLES_20MS && taken >= 2 {
+        let fade_frames = 96usize.min(CHUNK_FRAMES_20MS - taken / 2);
+        let last_l = buf[taken - 2] as f32;
+        let last_r = buf[taken - 1] as f32;
+        for f in 0..fade_frames {
+            let g = 1.0 - ((f + 1) as f32 / (fade_frames + 1) as f32);
+            buf[taken + f * 2] = (last_l * g) as i16;
+            buf[taken + f * 2 + 1] = (last_r * g) as i16;
+        }
+    }
+    has_data
+}
+
+fn update_mic_ns_chunk(
+    st: &mut MicNsState,
+    mic_buf: &[i16; CHUNK_SAMPLES_20MS],
+    mic_vol: f32,
+    mic_hp: &mut [f32; CHUNK_SAMPLES_20MS],
+) -> f32 {
+    let mut sum_sq = 0.0f32;
+    for frame in 0..CHUNK_FRAMES_20MS {
+        let idx = frame * 2;
+        let raw_l = (mic_buf[idx] as f32 / 32768.0) * mic_vol;
+        let raw_r = (mic_buf[idx + 1] as f32 / 32768.0) * mic_vol;
+        let hp_l = 0.989 * (st.hp_prev_out[0] + raw_l - st.hp_prev_in[0]);
+        st.hp_prev_in[0] = raw_l;
+        st.hp_prev_out[0] = hp_l;
+        let hp_r = 0.989 * (st.hp_prev_out[1] + raw_r - st.hp_prev_in[1]);
+        st.hp_prev_in[1] = raw_r;
+        st.hp_prev_out[1] = hp_r;
+        mic_hp[idx] = hp_l;
+        mic_hp[idx + 1] = hp_r;
+        sum_sq += 0.5 * (hp_l * hp_l + hp_r * hp_r);
+    }
+    let rms = (sum_sq / CHUNK_FRAMES_20MS as f32).sqrt();
+    if rms < st.noise_floor * 2.5 {
+        let alpha = if rms < st.noise_floor { 0.08 } else { 0.02 };
+        st.noise_floor = st.noise_floor * (1.0 - alpha) + rms * alpha;
+    }
+    let open_thresh = (st.noise_floor * 2.4).clamp(0.004, 0.045);
+    let close_thresh = open_thresh * 0.65;
+    if rms > open_thresh {
+        st.hangover_chunks = 9;
+        1.0
+    } else if st.hangover_chunks > 0 {
+        st.hangover_chunks -= 1;
+        1.0
+    } else if rms > close_thresh {
+        (rms / open_thresh).powi(2).max(0.25)
+    } else {
+        0.08
+    }
+}
+
+fn soft_limit_i16(l: f32, r: f32) -> (i16, i16) {
+    let peak = l.abs().max(r.abs());
+    let (lim_l, lim_r) = if peak > 0.92 {
+        let target_peak = 0.92 + 0.08 * ((peak - 0.92) / 0.08).tanh();
+        let g = target_peak / peak;
+        (l * g, r * g)
+    } else {
+        (l, r)
+    };
+    (
+        (lim_l.clamp(-1.0, 1.0) * 32767.0) as i16,
+        (lim_r.clamp(-1.0, 1.0) * 32767.0) as i16,
+    )
 }
 
 #[link(name = "avrt")]
@@ -510,7 +658,19 @@ fn run_wasapi_inner(
         let mut smooth_peak = 0.0f32;
         let mut scratch: Vec<i16> = Vec::new();
         while !stop.load(Ordering::Relaxed) {
-            let mut packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+            let mut packet_len = match capture_client.GetNextPacketSize() {
+                Ok(len) => len,
+                Err(err) => {
+                    let code = err.code();
+                    if code == AUDCLNT_E_DEVICE_INVALIDATED
+                        || code == AUDCLNT_E_RESOURCES_INVALIDATED
+                    {
+                        let _ = audio_client.Stop();
+                        return Err(err);
+                    }
+                    0
+                }
+            };
             if packet_len == 0 {
                 if !track.recording.load(Ordering::Relaxed) && scratch.capacity() > 0 {
                     scratch.clear();
@@ -600,7 +760,19 @@ fn run_wasapi_inner(
                 };
                 track.set_peak(smooth_peak);
 
-                packet_len = capture_client.GetNextPacketSize().unwrap_or(0);
+                packet_len = match capture_client.GetNextPacketSize() {
+                    Ok(len) => len,
+                    Err(err) => {
+                        let code = err.code();
+                        if code == AUDCLNT_E_DEVICE_INVALIDATED
+                            || code == AUDCLNT_E_RESOURCES_INVALIDATED
+                        {
+                            let _ = audio_client.Stop();
+                            return Err(err);
+                        }
+                        break;
+                    }
+                };
             }
         }
 

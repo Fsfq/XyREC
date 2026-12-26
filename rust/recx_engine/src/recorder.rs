@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type ScreenshotReq = Arc<Mutex<Option<(PathBuf, SyncSender<Result<(), String>>)>>>;
+type ReplayReq = Arc<Mutex<Option<(PathBuf, SyncSender<Result<u64, String>>)>>>;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -60,7 +61,7 @@ impl Default for PreviewFrameStore {
 }
 
 impl PreviewFrameStore {
-    fn update(&mut self, width: u32, height: u32, src: &[u8]) -> Option<(PreviewNotifyFn, usize)> {
+    pub(crate) fn update(&mut self, width: u32, height: u32, src: &[u8]) -> Option<(PreviewNotifyFn, usize)> {
         if self.rgba.len() != src.len() {
             self.rgba.resize(src.len(), 255);
             if self.rgba.capacity() > src.len().saturating_mul(2) {
@@ -341,6 +342,7 @@ struct ActiveRecording {
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     screenshot_req: ScreenshotReq,
+    replay_req: ReplayReq,
     audio_volumes: Arc<Mutex<(f32, f32)>>,
     join: Option<JoinHandle<()>>,
 }
@@ -451,10 +453,11 @@ impl RecXController {
     pub fn new(preview_store: Arc<Mutex<PreviewFrameStore>>) -> Self {
         let config = load_config();
         let metrics = Arc::new(SharedMetrics::new());
-        let hotkeys = HotkeyListener::start_with(
+        let hotkeys = HotkeyListener::start_with_replay(
             config.hotkey_record_vk,
             config.hotkey_pause_vk,
             config.hotkey_shot_vk,
+            config.hotkey_replay_vk,
         );
         let mut ctrl = Self {
             config,
@@ -524,14 +527,16 @@ impl RecXController {
         apply_exclude_from_capture(self.host_hwnd(), new_cfg.exclude_from_capture);
         let hk_changed = new_cfg.hotkey_record_vk != self.config.hotkey_record_vk
             || new_cfg.hotkey_pause_vk != self.config.hotkey_pause_vk
-            || new_cfg.hotkey_shot_vk != self.config.hotkey_shot_vk;
+            || new_cfg.hotkey_shot_vk != self.config.hotkey_shot_vk
+            || new_cfg.hotkey_replay_vk != self.config.hotkey_replay_vk;
         self.config = new_cfg;
         if hk_changed {
             self.hotkeys.stop();
-            self.hotkeys = HotkeyListener::start_with(
+            self.hotkeys = HotkeyListener::start_with_replay(
                 self.config.hotkey_record_vk,
                 self.config.hotkey_pause_vk,
                 self.config.hotkey_shot_vk,
+                self.config.hotkey_replay_vk,
             );
         }
 
@@ -749,11 +754,13 @@ impl RecXController {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let pause_flag = Arc::new(AtomicBool::new(false));
         let screenshot_req: ScreenshotReq = Arc::new(Mutex::new(None));
+        let replay_req: ReplayReq = Arc::new(Mutex::new(None));
         let audio_volumes = Arc::new(Mutex::new((cfg.system_volume, cfg.mic_volume)));
 
         let sf = Arc::clone(&stop_flag);
         let pf = Arc::clone(&pause_flag);
         let sc = Arc::clone(&screenshot_req);
+        let rr = Arc::clone(&replay_req);
         let av = Arc::clone(&audio_volumes);
         let metrics = Arc::clone(&self.metrics);
         let preview_store = Arc::clone(&self.preview_store);
@@ -768,6 +775,7 @@ impl RecXController {
                 sf,
                 pf,
                 sc,
+                rr,
                 av,
                 metrics,
                 preview_store,
@@ -780,11 +788,30 @@ impl RecXController {
             stop_flag,
             pause_flag,
             screenshot_req,
+            replay_req,
             audio_volumes,
             join: Some(join),
         });
 
         Ok(output_str)
+    }
+
+    pub fn save_replay(&mut self) -> Result<String, String> {
+        let Some(ref rec) = self.active_recording else {
+            return Err("Режим «Удачный кадр» не запущен".to_string());
+        };
+        let out = generate_output_path(&self.config.output_dir, "XyREC_Moment", "mp4");
+        let (tx, rx) = mpsc::sync_channel(1);
+        if let Ok(mut slot) = rec.replay_req.lock() {
+            *slot = Some((out.clone(), tx));
+        } else {
+            return Err("Ошибка блокировки буфера повтора".to_string());
+        }
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(_bytes)) => Ok(out.to_string_lossy().to_string()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("Таймаут сохранения момента".to_string()),
+        }
     }
 
     pub fn pause_recording(&mut self, paused: bool) -> bool {
@@ -1196,6 +1223,7 @@ fn run_recording_thread(
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     screenshot_req: ScreenshotReq,
+    replay_req: ReplayReq,
     audio_volumes: Arc<Mutex<(f32, f32)>>,
     metrics: Arc<SharedMetrics>,
     preview_store: Arc<Mutex<PreviewFrameStore>>,
@@ -1217,6 +1245,7 @@ fn run_recording_thread(
             &stop_flag,
             &pause_flag,
             &screenshot_req,
+            &replay_req,
             &audio_volumes,
             &metrics,
             &preview_store,
@@ -1348,6 +1377,7 @@ fn run_video_recording(
     stop_flag: &Arc<AtomicBool>,
     pause_flag: &Arc<AtomicBool>,
     screenshot_req: &ScreenshotReq,
+    replay_req: &ReplayReq,
     audio_volumes: &Arc<Mutex<(f32, f32)>>,
     metrics: &Arc<SharedMetrics>,
     preview_store: &Arc<Mutex<PreviewFrameStore>>,
@@ -1400,6 +1430,251 @@ fn run_video_recording(
         );
     }
     let has_any_audio = cfg.record_system_audio || cfg.record_mic;
+    let separate_tracks = cfg.separate_audio_tracks && cfg.record_system_audio && cfg.record_mic;
+    let use_mft = (cfg.experimental_micro_fmp4 || cfg.replay_mode)
+        && cfg.codec != crate::types::VideoCodec::Av1;
+    if use_mft {
+        let created = if cfg.replay_mode {
+            crate::mft_encoder::MftMicroFmp4Encoder::create_replay(
+                cfg.replay_buffer_sec.clamp(15, 300),
+                &d3d,
+                out_w,
+                out_h,
+                fps,
+                cfg.bitrate_kbps,
+                cfg.codec,
+                cfg.color_range,
+                cfg.rate_control,
+                cfg.quality,
+                cfg.keyframe_interval_sec,
+                cfg.encoder_preset,
+                cfg.audio_bitrate_kbps,
+                separate_tracks,
+            )
+        } else {
+            crate::mft_encoder::MftMicroFmp4Encoder::create(
+                output_path,
+                &d3d,
+                out_w,
+                out_h,
+                fps,
+                cfg.bitrate_kbps,
+                cfg.codec,
+                cfg.color_range,
+                cfg.rate_control,
+                cfg.quality,
+                cfg.keyframe_interval_sec,
+                cfg.encoder_preset,
+                cfg.audio_bitrate_kbps,
+                separate_tracks,
+            )
+        };
+        if let Ok(mut mft_enc) = created {
+            metrics.video_width.store(out_w, Ordering::Release);
+            metrics.video_height.store(out_h, Ordering::Release);
+            metrics.set_encoder_label(mft_enc.encoder_label.clone());
+
+            let mft_audio = if has_any_audio {
+                let eng = AudioEngine::start(
+                    cfg.record_system_audio,
+                    cfg.record_mic,
+                    cfg.system_audio_device_id.clone(),
+                    cfg.mic_device_id.clone(),
+                    cfg.system_volume,
+                    cfg.mic_volume,
+                );
+                eng.set_mic_noise_suppression(cfg.mic_noise_suppression);
+                eng.set_recording(true);
+                Some(eng)
+            } else {
+                None
+            };
+
+            metrics.set_state(RecorderState::Recording);
+            let mut mft_conv: Option<GpuVideoConverter> = None;
+            let timer = HighResTimer::new();
+            let mut clock = RecordingClock::new();
+            let mut frame_idx: u64 = 0;
+            let mut audio_chunk_idx: u64 = 0;
+            let audio_dur_hns: i64 = 200_000;
+            let mut audio_pcm = [0i16; CHUNK_SAMPLES_20MS];
+            let mut mic_pcm = [0i16; CHUNK_SAMPLES_20MS];
+            let mut last_seq: u64 = 0;
+            let mut last_submit_hns: i64 = -1_000_000;
+            let heartbeat_hns: i64 = 2_500_000;
+            let mut fps_win_start = Instant::now();
+            let mut fps_win_frames: u64 = 0;
+            let mut window_closed_err: Option<String> = None;
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                if capture.is_closed() {
+                    window_closed_err = Some("Записываемое окно было закрыто".to_string());
+                    break;
+                }
+                if let Some(ref eng) = mft_audio {
+                    if let Ok(vols) = audio_volumes.lock() {
+                        eng.set_volumes(vols.0, vols.1);
+                    }
+                    let (sp, mp) = eng.peaks();
+                    metrics.system_peak_bits.store(sp.to_bits(), Ordering::Relaxed);
+                    metrics.mic_peak_bits.store(mp.to_bits(), Ordering::Relaxed);
+                }
+                let paused = pause_flag.load(Ordering::Acquire);
+                clock.set_paused(paused);
+                if paused {
+                    if let Some((shot_path, tx)) = screenshot_req.lock().ok().and_then(|mut s| s.take()) {
+                        let r = if let Some((src_tex, _, _)) = capture.latest_texture() {
+                            save_bgra_texture_to_png(&d3d, &src_tex, &shot_path).map_err(|e| e.to_string())
+                        } else {
+                            Err("Нет доступного кадра для скриншота".to_string())
+                        };
+                        let _ = tx.send(r);
+                    }
+                    if let Some(ref eng) = mft_audio {
+                        eng.drain_rings();
+                    }
+                    timer.sleep_hns(150_000);
+                    continue;
+                }
+                mft_enc.poll_events();
+                if let Some((shot_path, tx)) = replay_req.lock().ok().and_then(|mut s| s.take()) {
+                    let r = mft_enc.save_replay_to(&shot_path).map_err(|e| e.to_string());
+                    let _ = tx.send(r);
+                }
+                let now_hns = clock.elapsed_hns();
+
+                let mut caught_up = 0usize;
+                while ((audio_chunk_idx as i64) * audio_dur_hns) <= now_hns && caught_up < 8 {
+                    let pts = (audio_chunk_idx as i64) * audio_dur_hns;
+                    if let Some(ref eng) = mft_audio {
+                        if separate_tracks {
+                            eng.mix_split_20ms(&mut audio_pcm, &mut mic_pcm);
+                            mft_enc.push_pcm_split_20ms(&audio_pcm, &mic_pcm, pts);
+                        } else {
+                            eng.mix_chunk_20ms(&mut audio_pcm);
+                            mft_enc.push_pcm_20ms(&audio_pcm, pts);
+                        }
+                    } else {
+                        audio_pcm.fill(0);
+                        mft_enc.push_pcm_20ms(&audio_pcm, pts);
+                    }
+                    audio_chunk_idx += 1;
+                    caught_up += 1;
+                }
+
+                let target_hns = ((frame_idx as i128) * 10_000_000 / (fps as i128)) as i64;
+                let next_hns = (((frame_idx + 1) as i128) * 10_000_000 / (fps as i128)) as i64;
+                let exact_dur = (next_hns - target_hns).max(1);
+                let frame_dur_hns: i64 = 10_000_000 / (fps as i64);
+                if now_hns < target_hns {
+                    let rem = target_hns - now_hns;
+                    if rem > 150_000 {
+                        timer.sleep_hns(150_000);
+                        continue;
+                    }
+                    if rem > 5_000 {
+                        timer.sleep_hns(rem - 5_000);
+                    }
+                    while clock.elapsed_hns() < target_hns && !stop_flag.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                    if stop_flag.load(Ordering::Relaxed) || pause_flag.load(Ordering::Acquire) {
+                        continue;
+                    }
+                } else if now_hns - target_hns > frame_dur_hns * 6 {
+                    let expected_idx = ((now_hns as i128) * (fps as i128) / 10_000_000) as u64;
+                    let skipped = expected_idx.saturating_sub(frame_idx);
+                    if skipped > 0 {
+                        // продлеваем длительность, чтобы видео не уходило короче аудио при лаге
+                        mft_enc.extend_frames_duration(skipped);
+                        metrics.dropped_frames.fetch_add(skipped, Ordering::Relaxed);
+                        frame_idx = expected_idx;
+                    }
+                }
+                let cur_seq = capture.sequence();
+                if let Some((src_tex, sw, sh)) = capture.latest_texture() {
+                    if let Some((shot_path, tx)) = screenshot_req.lock().ok().and_then(|mut s| s.take()) {
+                        let r = save_bgra_texture_to_png(&d3d, &src_tex, &shot_path)
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(r);
+                    }
+                    let is_static = last_submit_hns >= 0
+                        && cur_seq == last_seq
+                        && (target_hns - last_submit_hns) < heartbeat_hns;
+                    if is_static {
+                        // Bounded-VFR: спим VCN на статике, растим длительность последнего сэмпла
+                        mft_enc.extend_frames_duration(1);
+                        metrics.encoded_frames.fetch_add(1, Ordering::Relaxed);
+                        fps_win_frames += 1;
+                    } else {
+                        let full_range = cfg.color_range == ColorRange::Full;
+                        let need_conv = mft_conv
+                            .as_ref()
+                            .map(|c| !c.matches(sw, sh, out_w, out_h))
+                            .unwrap_or(true);
+                        if need_conv {
+                            mft_conv = GpuVideoConverter::new_with_fps(
+                                &d3d, sw, sh, out_w, out_h, true, full_range, fps,
+                            )
+                            .ok();
+                        }
+                        let mut slot_opt = mft_enc.acquire_slot();
+                        if slot_opt.is_none() {
+                            // ждём до 1 мс освобождения слота вместо мгновенного дропа
+                            for _ in 0..5 {
+                                timer.sleep_hns(2_000);
+                                slot_opt = mft_enc.acquire_slot();
+                                if slot_opt.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                        if let (Some(ref conv), Some((slot, nv12_tex))) = (&mft_conv, slot_opt) {
+                            if blt_convert(conv, &src_tex, &nv12_tex).is_ok()
+                                && mft_enc.submit_slot(slot, target_hns, exact_dur).is_ok()
+                            {
+                                last_seq = cur_seq;
+                                last_submit_hns = target_hns;
+                                metrics.encoded_frames.fetch_add(1, Ordering::Relaxed);
+                                fps_win_frames += 1;
+                            } else {
+                                mft_enc.extend_frames_duration(1);
+                                metrics.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            mft_enc.extend_frames_duration(1);
+                            metrics.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                frame_idx += 1;
+                metrics.elapsed_ms.store(clock.elapsed().as_millis() as u64, Ordering::Relaxed);
+                let win_s = fps_win_start.elapsed().as_secs_f32();
+                if win_s >= 0.5 {
+                    metrics.current_fps_bits.store((fps_win_frames as f32 / win_s).to_bits(), Ordering::Relaxed);
+                    fps_win_start = Instant::now();
+                    fps_win_frames = 0;
+                }
+            }
+            if let Some((_, tx)) = screenshot_req.lock().ok().and_then(|mut s| s.take()) {
+                let _ = tx.send(Err("Запись завершена".to_string()));
+            }
+            if let Some((_, tx)) = replay_req.lock().ok().and_then(|mut s| s.take()) {
+                let _ = tx.send(Err("Запись завершена".to_string()));
+            }
+            if let Some(mut eng) = mft_audio {
+                eng.set_recording(false);
+                eng.stop();
+            }
+            mft_enc
+                .finalize()
+                .map_err(|e| format!("Ошибка финализации fMP4: {}", e))?;
+            if let Some(err) = window_closed_err {
+                return Err(err);
+            }
+            return Ok(());
+        }
+    }
     // без AAC тг и дискорд кидают видео как гифку
     let with_audio = true;
 

@@ -3,8 +3,11 @@ mod capture;
 mod d3d;
 mod encoder;
 mod enumerate;
+mod fmp4;
 mod hotkeys;
 mod library;
+mod mft_encoder;
+mod player;
 mod recorder;
 mod types;
 
@@ -22,6 +25,11 @@ use crate::types::RecordingConfig;
 static MINI_MODE: AtomicBool = AtomicBool::new(false);
 static PREVIEW_STORE: OnceLock<Arc<Mutex<PreviewFrameStore>>> = OnceLock::new();
 static ENGINE: OnceLock<Mutex<RecXController>> = OnceLock::new();
+static PLAYER: OnceLock<Mutex<crate::player::NativeVideoPlayer>> = OnceLock::new();
+
+fn player() -> &'static Mutex<crate::player::NativeVideoPlayer> {
+    PLAYER.get_or_init(|| Mutex::new(crate::player::NativeVideoPlayer::new()))
+}
 
 fn preview_store() -> &'static Arc<Mutex<PreviewFrameStore>> {
     PREVIEW_STORE.get_or_init(|| Arc::new(Mutex::new(PreviewFrameStore::default())))
@@ -53,9 +61,19 @@ pub extern "C" fn recx_init() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn recx_shutdown() {
+    if let Some(m) = PLAYER.get() {
+        if let Ok(mut p) = m.lock() {
+            p.stop();
+        }
+    }
     if let Some(m) = ENGINE.get() {
         if let Ok(mut ctrl) = m.lock() {
             ctrl.shutdown();
+        }
+    }
+    if let Some(m) = PREVIEW_STORE.get() {
+        if let Ok(mut st) = m.lock() {
+            st.clear_and_shrink();
         }
     }
 }
@@ -277,4 +295,184 @@ pub extern "C" fn recx_get_mini_mode() -> i32 {
 #[no_mangle]
 pub extern "C" fn recx_set_mini_mode(enabled: i32) {
     MINI_MODE.store(enabled != 0, Ordering::Release);
+}
+
+#[no_mangle]
+pub extern "C" fn recx_save_replay() -> *mut c_char {
+    let res = engine()
+        .lock()
+        .map_err(|_| "Движок занят".to_string())
+        .and_then(|mut c| c.save_replay());
+    let resp = match res {
+        Ok(path) => serde_json::json!({ "ok": true, "path": path }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    };
+    to_c_string(resp)
+}
+
+#[no_mangle]
+pub extern "C" fn recx_trim_recording(path_ptr: *const c_char, start_ms: u64, end_ms: u64) -> *mut c_char {
+    let Some(src) = from_c_str(path_ptr) else {
+        return to_c_string(serde_json::json!({ "ok": false, "error": "Пустой путь" }).to_string());
+    };
+    let src_path = std::path::PathBuf::from(&src);
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("XyREC_Trim");
+    let dir = src_path
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("");
+    let dst_path = crate::library::generate_output_path(dir, &format!("{}_trim", stem), "mp4");
+    let resp = match crate::fmp4::trim_fmp4(&src_path, &dst_path, start_ms, end_ms) {
+        Ok(_) => serde_json::json!({ "ok": true, "path": dst_path.to_string_lossy().to_string() }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    };
+    to_c_string(resp)
+}
+
+#[no_mangle]
+pub extern "C" fn recx_get_thumbnail_path(path_ptr: *const c_char) -> *mut c_char {
+    let Some(src) = from_c_str(path_ptr) else {
+        return to_c_string(String::new());
+    };
+    let out = crate::library::get_video_thumbnail_png(&src).unwrap_or_default();
+    to_c_string(out)
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_open(path_ptr: *const c_char) -> i32 {
+    let Some(src) = from_c_str(path_ptr) else {
+        return 0;
+    };
+    if let Ok(mut p) = player().lock() {
+        p.open(src, Arc::clone(preview_store()));
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_toggle_pause() -> i32 {
+    player()
+        .lock()
+        .map(|p| if p.toggle_pause() { 1 } else { 0 })
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_set_muted(muted: i32) -> i32 {
+    player()
+        .lock()
+        .map(|p| if p.set_muted(muted != 0) { 1 } else { 0 })
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_set_speed(speed: f32) -> f32 {
+    player()
+        .lock()
+        .map(|p| p.set_speed(speed))
+        .unwrap_or(1.0)
+}
+
+#[no_mangle]
+pub extern "C" fn recx_rename_recording(
+    path_ptr: *const c_char,
+    new_name_ptr: *const c_char,
+) -> *mut c_char {
+    let Some(src) = from_c_str(path_ptr) else {
+        return to_c_string(serde_json::json!({ "ok": false, "error": "Пустой путь" }).to_string());
+    };
+    let Some(new_name) = from_c_str(new_name_ptr) else {
+        return to_c_string(serde_json::json!({ "ok": false, "error": "Пустое имя" }).to_string());
+    };
+    let resp = match crate::library::rename_recording(&src, &new_name) {
+        Ok(new_path) => serde_json::json!({ "ok": true, "path": new_path }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    };
+    to_c_string(resp)
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_seek(pos_ms: u64) {
+    if let Ok(p) = player().lock() {
+        p.seek(pos_ms);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_step_frame() {
+    if let Ok(p) = player().lock() {
+        p.step_frame();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_snapshot_png(out_dir_ptr: *const c_char) -> *mut c_char {
+    let out_dir = from_c_str(out_dir_ptr).unwrap_or_default();
+    if out_dir.trim().is_empty() {
+        return to_c_string(serde_json::json!({ "ok": false, "error": "Нет папки" }).to_string());
+    }
+    let frame_copy = preview_store().lock().ok().and_then(|st| {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let needed = st.copy_rgba(std::ptr::null_mut(), 0, &mut w, &mut h);
+        if needed >= 0 || w == 0 || h == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; (-needed) as usize];
+        if st.copy_rgba(buf.as_mut_ptr(), buf.len(), &mut w, &mut h) == 1 {
+            Some((buf, w, h))
+        } else {
+            None
+        }
+    });
+    let Some((rgba, w, h)) = frame_copy else {
+        return to_c_string(serde_json::json!({ "ok": false, "error": "Нет кадра" }).to_string());
+    };
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let name = format!("XyREC_Frame_{}_{:03}.png", dur.as_secs(), dur.subsec_millis());
+    let out_path = std::path::Path::new(&out_dir).join(name);
+    let out_str = out_path.to_string_lossy().to_string();
+    let resp = match crate::library::save_rgba_png(&rgba, w, h, &out_str) {
+        Ok(p) => serde_json::json!({ "ok": true, "path": p }).to_string(),
+        Err(e) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+    };
+    to_c_string(resp)
+}
+
+#[no_mangle]
+pub extern "C" fn recx_copy_file_to_clipboard(path_ptr: *const c_char) -> i32 {
+    let Some(path) = from_c_str(path_ptr) else {
+        return 0;
+    };
+    if crate::library::copy_file_to_clipboard(&path).is_ok() {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_stop() {
+    if let Ok(mut p) = player().lock() {
+        p.stop();
+    }
+    if let Ok(mut st) = preview_store().lock() {
+        st.clear_and_shrink();
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn recx_player_state_json() -> *mut c_char {
+    let json = player()
+        .lock()
+        .map(|p| p.state_json())
+        .unwrap_or_else(|_| "{}".to_string());
+    to_c_string(json)
 }

@@ -168,12 +168,7 @@ class _Md3eHeroRecordButtonState extends State<Md3eHeroRecordButton>
       ],
     );
 
-    final Border? border = isActive
-        ? null
-        : Border.all(
-            color: cs.onSurface.withValues(alpha: 0.14),
-            width: 1,
-          );
+    const Border? border = null;
 
     return Tooltip(
       message: isActive ? 'Остановить запись (F9)' : 'Начать запись (F9)',

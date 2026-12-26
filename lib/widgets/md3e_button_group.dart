@@ -212,21 +212,34 @@ class Md3eStandardButtonGroup extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         for (int i = 0; i < actions.length; i++) ...[
-          if (i > 0) const SizedBox(width: 8),
-          _buildAction(context, cs, actions[i]),
+          if (i > 0) const SizedBox(width: 2),
+          _buildAction(context, cs, actions[i], i, actions.length),
         ],
       ],
     );
   }
 
   Widget _buildAction(
-      BuildContext context, ColorScheme cs, StandardGroupAction act) {
+    BuildContext context,
+    ColorScheme cs,
+    StandardGroupAction act,
+    int index,
+    int total,
+  ) {
+    final isFirst = index == 0;
+    final isLast = index == total - 1;
+    final double outer = height / 2;
+    final double inner = 6;
+    final radius = BorderRadius.horizontal(
+      left: Radius.circular(isFirst ? outer : inner),
+      right: Radius.circular(isLast ? outer : inner),
+    );
     return ExpressivePressable(
       enabled: act.enabled,
       onTap: act.onPressed,
       tooltip: act.tooltip,
-      pressedScale: 0.92,
-      hoverScale: 1.03,
+      pressedScale: 0.94,
+      hoverScale: 1.0,
       builder: (ctx, hovered, pressed) {
         final Color baseBg =
             act.selected ? cs.primary : cs.surfaceContainerHighest;
@@ -247,12 +260,12 @@ class Md3eStandardButtonGroup extends StatelessWidget {
             builder: (ctx, animBg, _) {
               return Container(
                 height: height,
-                width: act.label != null ? null : height,
+                width: act.label != null ? null : height + 4,
                 padding: EdgeInsets.symmetric(
                     horizontal: act.label != null ? 16 : 0),
                 decoration: BoxDecoration(
                   color: animBg,
-                  borderRadius: BorderRadius.circular(height / 2),
+                  borderRadius: radius,
                 ),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,

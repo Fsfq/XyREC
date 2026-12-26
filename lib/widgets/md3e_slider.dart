@@ -27,6 +27,7 @@ class Md3eSlider extends StatefulWidget {
 
 class _Md3eSliderState extends State<Md3eSlider> {
   bool _dragging = false;
+  bool _tapped = false;
   bool _hovered = false;
 
   void _handleUpdate(double localX, double width) {
@@ -50,7 +51,7 @@ class _Md3eSliderState extends State<Md3eSlider> {
     final ratio =
         range > 1e-6 ? ((widget.value - widget.min) / range).clamp(0.0, 1.0) : 0.0;
 
-    final targetHandleWidth = _dragging ? 2.5 : (_hovered ? 4.5 : 4.0);
+    final targetHandleWidth = (_dragging || _tapped) ? 2.5 : (_hovered ? 4.5 : 4.0);
     final activeColor = enabled ? cs.primary : cs.onSurfaceVariant.withValues(alpha: 0.35);
     final inactiveColor = cs.surfaceContainerHighest;
 
@@ -80,12 +81,12 @@ class _Md3eSliderState extends State<Md3eSlider> {
                   enabled ? () => setState(() => _dragging = false) : null,
               onTapDown: enabled
                   ? (d) {
-                      setState(() => _dragging = true);
+                      setState(() => _tapped = true);
                       _handleUpdate(d.localPosition.dx, width);
                     }
                   : null,
-              onTapUp: enabled ? (_) => setState(() => _dragging = false) : null,
-              onTapCancel: enabled ? () => setState(() => _dragging = false) : null,
+              onTapUp: enabled ? (_) => setState(() => _tapped = false) : null,
+              onTapCancel: enabled ? () => setState(() => _tapped = false) : null,
               child: SizedBox(
                 height: widget.handleHeight + 8,
                 width: double.infinity,

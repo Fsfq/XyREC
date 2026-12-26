@@ -109,7 +109,7 @@ class Md3eNavigationRail extends StatelessWidget {
                   expanded: showExpandedLayout,
                   onTap: () => onSelect(i),
                 ),
-                const SizedBox(height: 6),
+                const SizedBox(height: 10),
               ],
               const Spacer(),
               footer,
@@ -254,8 +254,8 @@ class _RailItemState extends State<_RailItem> {
                       ),
                       if (dest.badgeCount > 0)
                         Positioned(
-                          right: 2,
-                          top: -4,
+                          right: -2,
+                          top: 0,
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 5, vertical: 1),

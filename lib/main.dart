@@ -117,9 +117,19 @@ class _RecXShellState extends State<_RecXShell> {
           ..hideCurrentSnackBar()
           ..showSnackBar(
             SnackBar(
-              content: Text(msg),
-              duration: const Duration(seconds: 3),
-              margin: const EdgeInsets.all(12),
+              content: Text(
+                msg,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12),
+              ),
+              behavior: SnackBarBehavior.floating,
+              width: 340,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+              duration: const Duration(seconds: 2),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(Md3eRadius.full),
+              ),
             ),
           );
       });
@@ -169,6 +179,9 @@ class _RecXShellState extends State<_RecXShell> {
                   onToggleExpand: () =>
                       setState(() => _railExpanded = !_railExpanded),
                   onSelect: (idx) {
+                    if (_selectedIndex == 1 && idx != 1) {
+                      ctrl.playerStop();
+                    }
                     setState(() {
                       _selectedIndex = idx;
                       _tabVisited[idx] = true;
@@ -200,8 +213,10 @@ class _RecXShellState extends State<_RecXShell> {
                             child: _tabVisited[1]
                                 ? ListenableBuilder(
                                     listenable: ctrl,
-                                    builder: (context, _) =>
-                                        LibraryScreen(controller: ctrl),
+                                    builder: (context, _) => LibraryScreen(
+                                      controller: ctrl,
+                                      isActive: _selectedIndex == 1,
+                                    ),
                                   )
                                 : const SizedBox.shrink(),
                           ),

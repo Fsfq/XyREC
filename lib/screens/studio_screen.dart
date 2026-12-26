@@ -51,27 +51,74 @@ class _StudioScreenState extends State<StudioScreen> {
                         child: Row(
                           children: [
                             SizedBox(
-                              width: 340,
-                              child: Md3eConnectedButtonGroup<CaptureMode>(
+                              width: 448,
+                              child: Md3eConnectedButtonGroup<_StudioMode>(
                                 enabled: !locked,
                                 height: 38,
-                                selected: cfg.mode,
-                                onSelected: controller.setMode,
+                                selected: cfg.replayMode &&
+                                        cfg.mode != CaptureMode.audioOnly
+                                    ? _StudioMode.replay
+                                    : switch (cfg.mode) {
+                                        CaptureMode.display =>
+                                          _StudioMode.display,
+                                        CaptureMode.window =>
+                                          _StudioMode.window,
+                                        CaptureMode.audioOnly =>
+                                          _StudioMode.audioOnly,
+                                      },
+                                onSelected: (m) {
+                                  switch (m) {
+                                    case _StudioMode.display:
+                                      controller.setMode(
+                                        CaptureMode.display,
+                                        replayMode: false,
+                                      );
+                                      break;
+                                    case _StudioMode.window:
+                                      controller.setMode(
+                                        CaptureMode.window,
+                                        replayMode: false,
+                                      );
+                                      break;
+                                    case _StudioMode.replay:
+                                      controller.setMode(
+                                        cfg.mode == CaptureMode.audioOnly
+                                            ? CaptureMode.display
+                                            : cfg.mode,
+                                        replayMode: true,
+                                      );
+                                      break;
+                                    case _StudioMode.audioOnly:
+                                      controller.setMode(
+                                        CaptureMode.audioOnly,
+                                        replayMode: false,
+                                      );
+                                      break;
+                                  }
+                                },
                                 options: const [
                                   ConnectedGroupOption(
-                                    value: CaptureMode.display,
+                                    value: _StudioMode.display,
                                     label: 'Экран',
                                     icon: Icons.desktop_windows_outlined,
                                     selectedIcon: Icons.desktop_windows_rounded,
                                   ),
                                   ConnectedGroupOption(
-                                    value: CaptureMode.window,
+                                    value: _StudioMode.window,
                                     label: 'Окно',
                                     icon: Icons.web_asset_outlined,
                                     selectedIcon: Icons.web_asset_rounded,
                                   ),
                                   ConnectedGroupOption(
-                                    value: CaptureMode.audioOnly,
+                                    value: _StudioMode.replay,
+                                    label: 'Момент',
+                                    icon: Icons.history_rounded,
+                                    selectedIcon: Icons.history_rounded,
+                                    tooltip:
+                                        'Удачный кадр: кольцо последних сек (F8)',
+                                  ),
+                                  ConnectedGroupOption(
+                                    value: _StudioMode.audioOnly,
                                     label: 'Аудио',
                                     icon: Icons.graphic_eq_outlined,
                                     selectedIcon: Icons.graphic_eq_rounded,
@@ -80,54 +127,27 @@ class _StudioScreenState extends State<StudioScreen> {
                               ),
                             ),
                             const SizedBox(width: 8),
-                            _ToolbarIconButton(
-                              icon: Icons.refresh_rounded,
-                              tooltip: 'Обновить источники',
-                              onTap: controller.refreshSources,
-                            ),
-                            if (!isAudio) ...[
-                              const SizedBox(width: 8),
-                              _ToolbarIconButton(
-                                icon: controller.previewEnabled
-                                    ? Icons.visibility_rounded
-                                    : Icons.visibility_off_rounded,
-                                tooltip: controller.previewEnabled
-                                    ? 'Скрыть превью'
-                                    : 'Показать превью',
-                                selected: !controller.previewEnabled,
-                                onTap: controller.togglePreviewEnabled,
-                              ),
-                              if (controller.previewEnabled) ...[
-                                const SizedBox(width: 8),
-                                SizedBox(
-                                  width: 248,
-                                  child: Md3eConnectedButtonGroup<PreviewQuality>(
-                                    height: 36,
-                                    selected: cfg.previewQuality,
-                                    onSelected: (pq) => controller.updateConfig(
-                                      cfg.copyWith(previewQuality: pq),
-                                    ),
-                                    options: const [
-                                      ConnectedGroupOption(
-                                        value: PreviewQuality.compressed,
-                                        label: 'Сжатое',
-                                        tooltip: '640×360 минимум GPU',
-                                      ),
-                                      ConnectedGroupOption(
-                                        value: PreviewQuality.sharp,
-                                        label: 'Чёткое',
-                                        tooltip: '1280×720 чистое превью',
-                                      ),
-                                      ConnectedGroupOption(
-                                        value: PreviewQuality.exact,
-                                        label: 'Точно',
-                                        tooltip: 'Как запись: BT.709 NV12',
-                                      ),
-                                    ],
-                                  ),
+                            Md3eStandardButtonGroup(
+                              height: 38,
+                              actions: [
+                                StandardGroupAction(
+                                  icon: Icons.refresh_rounded,
+                                  tooltip: 'Обновить источники',
+                                  onPressed: controller.refreshSources,
                                 ),
+                                if (!isAudio)
+                                  StandardGroupAction(
+                                    icon: controller.previewEnabled
+                                        ? Icons.visibility_rounded
+                                        : Icons.visibility_off_rounded,
+                                    tooltip: controller.previewEnabled
+                                        ? 'Скрыть превью'
+                                        : 'Показать превью',
+                                    selected: !controller.previewEnabled,
+                                    onPressed: controller.togglePreviewEnabled,
+                                  ),
                               ],
-                            ],
+                            ),
                           ],
                         ),
                       ),
@@ -186,9 +206,6 @@ class _StudioScreenState extends State<StudioScreen> {
           clipBehavior: Clip.hardEdge,
           decoration: BoxDecoration(
             color: cs.surface,
-            border: _showInspector
-                ? Border(left: BorderSide(color: cs.outlineVariant))
-                : null,
           ),
           child: OverflowBox(
             alignment: Alignment.topLeft,
@@ -200,6 +217,65 @@ class _StudioScreenState extends State<StudioScreen> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   _SourceSection(controller: controller),
+                  if (!isAudio && cfg.replayMode) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      'Буфер момента (сохранить: F8)',
+                      style: Theme.of(context)
+                          .textTheme
+                          .labelMedium
+                          ?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 6),
+                    Md3eConnectedButtonGroup<int>(
+                      enabled: !locked,
+                      height: 34,
+                      selected: cfg.replayBufferSec,
+                      onSelected: (sec) => controller.updateConfig(
+                        cfg.copyWith(replayBufferSec: sec),
+                      ),
+                      options: const [
+                        ConnectedGroupOption(value: 30, label: '30 с'),
+                        ConnectedGroupOption(value: 70, label: '70 с'),
+                        ConnectedGroupOption(value: 120, label: '120 с'),
+                      ],
+                    ),
+                  ],
+                  if (!isAudio && controller.previewEnabled) ...[
+                    const SizedBox(height: 12),
+                    Text(
+                      'Качество превью',
+                      style: Theme.of(context)
+                          .textTheme
+                          .labelMedium
+                          ?.copyWith(color: cs.onSurfaceVariant),
+                    ),
+                    const SizedBox(height: 6),
+                    Md3eConnectedButtonGroup<PreviewQuality>(
+                      height: 34,
+                      selected: cfg.previewQuality,
+                      onSelected: (pq) => controller.updateConfig(
+                        cfg.copyWith(previewQuality: pq),
+                      ),
+                      options: const [
+                        ConnectedGroupOption(
+                          value: PreviewQuality.compressed,
+                          label: 'Сжатое',
+                          tooltip: '640×360 минимум GPU',
+                        ),
+                        ConnectedGroupOption(
+                          value: PreviewQuality.sharp,
+                          label: 'Чёткое',
+                          tooltip: '1280×720 чистое превью',
+                        ),
+                        ConnectedGroupOption(
+                          value: PreviewQuality.exact,
+                          label: 'Точно',
+                          tooltip: 'Как запись: BT.709 NV12',
+                        ),
+                      ],
+                    ),
+                  ],
                   AnimatedSize(
                     duration: const Duration(milliseconds: 220),
                     curve: Curves.easeOutCubic,
@@ -228,47 +304,7 @@ class _StudioScreenState extends State<StudioScreen> {
   }
 }
 
-class _ToolbarIconButton extends StatelessWidget {
-  const _ToolbarIconButton({
-    required this.icon,
-    required this.tooltip,
-    required this.onTap,
-    this.selected = false,
-  });
-
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onTap;
-  final bool selected;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return ExpressivePressable(
-      onTap: onTap,
-      tooltip: tooltip,
-      pressedScale: 0.92,
-      hoverScale: 1.02,
-      builder: (ctx, hovered, pressed) {
-        final bg = selected
-            ? cs.primary
-            : hovered
-                ? cs.surfaceContainerHighest
-                : cs.surfaceContainerHigh;
-        final fg = selected ? cs.onPrimary : cs.onSurfaceVariant;
-        return Container(
-          width: 38,
-          height: 38,
-          decoration: BoxDecoration(
-            color: bg,
-            borderRadius: BorderRadius.circular(Md3eRadius.full),
-          ),
-          child: Icon(icon, size: 18, color: fg),
-        );
-      },
-    );
-  }
-}
+enum _StudioMode { display, window, replay, audioOnly }
 
 class _TransportBar extends StatelessWidget {
   const _TransportBar({required this.controller});
@@ -283,54 +319,25 @@ class _TransportBar extends StatelessWidget {
       valueListenable: controller.telemetryNotifier,
       builder: (context, tel, _) {
         final energy = math.max(tel.systemPeak, tel.micPeak);
-        final gpuShort = controller.sources.gpuName.isNotEmpty
-            ? '  ${controller.sources.gpuName}'
-            : '';
-        final dropsText =
-            tel.droppedFrames > 0 ? '  ${tel.droppedFrames} дроп' : '';
-        final resText = (tel.videoWidth > 0 && tel.videoHeight > 0)
-            ? '${tel.videoWidth}×${tel.videoHeight}  '
-            : '';
-        final statusLine = tel.isActive
-            ? '$resText${tel.encoderLabel.isEmpty ? 'Запись' : tel.encoderLabel}  ${tel.currentFps > 0 ? '${tel.currentFps.toStringAsFixed(0)} FPS' : ''}  ${formatBytes(tel.fileSizeBytes)}$dropsText'
-            : cfg.mode == CaptureMode.audioOnly
-                ? '${cfg.audioOnlyFormat == AudioOnlyFormat.wav ? 'WAV PCM' : 'M4A AAC'}  ${cfg.audioBitrateKbps} кбит/с'
-                : '${cfg.fps} FPS  ${cfg.codec.name.toUpperCase()}  ${(cfg.bitrateKbps / 1000).toStringAsFixed(0)} Мбит/с$gpuShort';
 
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
           child: Row(
             children: [
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      controller.countdownRemaining > 0
-                          ? 'Старт через ${controller.countdownRemaining}...'
-                          : formatDurationMs(tel.elapsedMs),
-                      style: Md3eTypography.emphasizedHeadlineSmall(context)
-                          .copyWith(
-                        color: tel.isRecording
-                            ? cs.error
-                            : controller.countdownRemaining > 0
-                                ? cs.primary
-                                : cs.onSurface,
-                        fontFeatures: Md3eTypography.tabular,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      statusLine,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: cs.onSurfaceVariant,
-                            fontFeatures: Md3eTypography.tabular,
-                          ),
-                    ),
-                  ],
+                child: Text(
+                  controller.countdownRemaining > 0
+                      ? 'Старт через ${controller.countdownRemaining}...'
+                      : formatDurationMs(tel.elapsedMs),
+                  style: Md3eTypography.emphasizedHeadlineSmall(context)
+                      .copyWith(
+                    color: tel.isRecording
+                        ? cs.error
+                        : controller.countdownRemaining > 0
+                            ? cs.primary
+                            : cs.onSurface,
+                    fontFeatures: Md3eTypography.tabular,
+                  ),
                 ),
               ),
               Md3eStandardButtonGroup(
@@ -344,6 +351,13 @@ class _TransportBar extends StatelessWidget {
                     tooltip: tel.isPaused ? 'Продолжить (F10)' : 'Пауза (F10)',
                     onPressed: controller.togglePause,
                   ),
+                  if (cfg.mode != CaptureMode.audioOnly && cfg.replayMode)
+                    StandardGroupAction(
+                      icon: Icons.history_rounded,
+                      enabled: tel.isRecording || tel.isPaused,
+                      tooltip: 'Сохранить удачный кадр (F8)',
+                      onPressed: controller.saveReplay,
+                    ),
                   if (cfg.mode != CaptureMode.audioOnly)
                     StandardGroupAction(
                       icon: Icons.photo_camera_outlined,
@@ -402,7 +416,6 @@ class _SourceSection extends StatelessWidget {
             decoration: BoxDecoration(
               color: cs.surfaceContainerHigh,
               borderRadius: BorderRadius.circular(Md3eRadius.medium),
-              border: Border.all(color: cs.outlineVariant),
             ),
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             child: DropdownButtonHideUnderline(
@@ -473,7 +486,6 @@ class _SourceSection extends StatelessWidget {
                   decoration: BoxDecoration(
                     color: cs.surfaceContainerHigh,
                     borderRadius: BorderRadius.circular(Md3eRadius.small),
-                    border: Border.all(color: cs.outlineVariant),
                   ),
                   child: Row(
                     children: [
@@ -742,8 +754,15 @@ class _VideoSection extends StatelessWidget {
           enabled: !locked,
           height: 34,
           selected: cfg.codec,
-          onSelected: (codec) =>
-              controller.updateConfig(cfg.copyWith(codec: codec)),
+          onSelected: (codec) => controller.updateConfig(
+            codec == VideoCodec.av1
+                ? cfg.copyWith(
+                    codec: codec,
+                    replayMode: false,
+                    experimentalMicroFmp4: false,
+                  )
+                : cfg.copyWith(codec: codec),
+          ),
           options: const [
             ConnectedGroupOption(
               value: VideoCodec.h264,
@@ -937,7 +956,6 @@ class _StyledDropdown<T> extends StatelessWidget {
         decoration: BoxDecoration(
           color: cs.surfaceContainerHigh,
           borderRadius: BorderRadius.circular(Md3eRadius.medium),
-          border: Border.all(color: cs.outlineVariant),
         ),
         child: DropdownButtonHideUnderline(
           child: DropdownButton<T>(

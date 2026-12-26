@@ -15,6 +15,7 @@ pub const HK_NONE: i32 = 0;
 pub const HK_TOGGLE_RECORD: i32 = 1;
 pub const HK_TOGGLE_PAUSE: i32 = 2;
 pub const HK_SCREENSHOT: i32 = 3;
+pub const HK_SAVE_REPLAY: i32 = 4;
 
 pub struct HotkeyListener {
     pending: Arc<AtomicI32>,
@@ -22,7 +23,7 @@ pub struct HotkeyListener {
 }
 
 impl HotkeyListener {
-    pub fn start_with(rec_vk: u32, pause_vk: u32, shot_vk: u32) -> Self {
+    pub fn start_with_replay(rec_vk: u32, pause_vk: u32, shot_vk: u32, replay_vk: u32) -> Self {
         let pending = Arc::new(AtomicI32::new(HK_NONE));
         let thread_id = Arc::new(AtomicU32::new(0));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -42,6 +43,9 @@ impl HotkeyListener {
             if shot_vk != 0 {
                 let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_SCREENSHOT, HOT_KEY_MODIFIERS(0), shot_vk);
             }
+            if replay_vk != 0 {
+                let _ = RegisterHotKey(Some(HWND(std::ptr::null_mut())), HK_SAVE_REPLAY, HOT_KEY_MODIFIERS(0), replay_vk);
+            }
 
             let mut msg = MSG::default();
             loop {
@@ -51,7 +55,11 @@ impl HotkeyListener {
                 }
                 if msg.message == WM_HOTKEY {
                     let id = msg.wParam.0 as i32;
-                    if id == HK_TOGGLE_RECORD || id == HK_TOGGLE_PAUSE || id == HK_SCREENSHOT {
+                    if id == HK_TOGGLE_RECORD
+                        || id == HK_TOGGLE_PAUSE
+                        || id == HK_SCREENSHOT
+                        || id == HK_SAVE_REPLAY
+                    {
                         p_clone.store(id, Ordering::Release);
                     }
                 }
@@ -60,6 +68,7 @@ impl HotkeyListener {
             let _ = UnregisterHotKey(Some(HWND(std::ptr::null_mut())), HK_TOGGLE_RECORD);
             let _ = UnregisterHotKey(Some(HWND(std::ptr::null_mut())), HK_TOGGLE_PAUSE);
             let _ = UnregisterHotKey(Some(HWND(std::ptr::null_mut())), HK_SCREENSHOT);
+            let _ = UnregisterHotKey(Some(HWND(std::ptr::null_mut())), HK_SAVE_REPLAY);
         });
 
         let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(200));

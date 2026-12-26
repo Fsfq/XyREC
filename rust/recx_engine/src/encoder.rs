@@ -621,7 +621,7 @@ impl Drop for Mp4Encoder {
     }
 }
 
-fn normalize_aac_bitrate(kbps: u32) -> u32 {
+pub(crate) fn normalize_aac_bitrate(kbps: u32) -> u32 {
     // Лимит AAC
     match kbps {
         0..=112 => 96,

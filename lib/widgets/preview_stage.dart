@@ -21,15 +21,32 @@ class _PreviewStageState extends State<PreviewStage> {
   late bool _previewActive;
   late int _previewWidth;
   late int _previewHeight;
+  final TransformationController _zoomCtrl = TransformationController();
+  double _zoomScale = 1.0;
 
   void _onController() {
     if (mounted) setState(() {});
+  }
+
+  void _onZoomChanged() {
+    final s = _zoomCtrl.value.getMaxScaleOnAxis();
+    if ((s - _zoomScale).abs() > 0.01 && mounted) {
+      setState(() => _zoomScale = s);
+    }
+  }
+
+  void _resetZoom() {
+    _zoomCtrl.value = Matrix4.identity();
+    if (_zoomScale != 1.0 && mounted) {
+      setState(() => _zoomScale = 1.0);
+    }
   }
 
   @override
   void initState() {
     super.initState();
     _syncFromTelemetry(widget.controller.telemetry);
+    _zoomCtrl.addListener(_onZoomChanged);
     widget.controller.telemetryNotifier.addListener(_onTelemetry);
     widget.controller.addListener(_onController);
   }
@@ -48,6 +65,8 @@ class _PreviewStageState extends State<PreviewStage> {
 
   @override
   void dispose() {
+    _zoomCtrl.removeListener(_onZoomChanged);
+    _zoomCtrl.dispose();
     widget.controller.telemetryNotifier.removeListener(_onTelemetry);
     widget.controller.removeListener(_onController);
     super.dispose();
@@ -94,10 +113,6 @@ class _PreviewStageState extends State<PreviewStage> {
       decoration: BoxDecoration(
         color: cs.surface,
         borderRadius: BorderRadius.circular(Md3eRadius.medium),
-        border: Border.all(
-          color: _isRecording ? cs.error : cs.outlineVariant,
-          width: 1,
-        ),
       ),
       clipBehavior: Clip.hardEdge,
       child: AnimatedSwitcher(
@@ -129,17 +144,63 @@ class _PreviewStageState extends State<PreviewStage> {
                           onEnable: controller.togglePreviewEnabled,
                         )
                       : hasTexture
-                          ? Center(
-                              child: AspectRatio(
-                                aspectRatio: _previewWidth / _previewHeight,
-                                child: Texture(
-                                  textureId: controller.previewTextureId,
-                                  filterQuality:
-                                      cfg.previewQuality == PreviewQuality.exact
-                                          ? FilterQuality.medium
-                                          : FilterQuality.low,
+                          ? Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                GestureDetector(
+                                  onDoubleTap: _resetZoom,
+                                  child: InteractiveViewer(
+                                    transformationController: _zoomCtrl,
+                                    minScale: 1.0,
+                                    maxScale: 8.0,
+                                    panEnabled: _zoomScale > 1.01,
+                                    scaleEnabled: true,
+                                    clipBehavior: Clip.hardEdge,
+                                    child: Center(
+                                      child: AspectRatio(
+                                        aspectRatio:
+                                            _previewWidth / _previewHeight,
+                                        child: Texture(
+                                          textureId:
+                                              controller.previewTextureId,
+                                          filterQuality: _zoomScale > 1.01
+                                              ? FilterQuality.none
+                                              : (cfg.previewQuality ==
+                                                      PreviewQuality.exact
+                                                  ? FilterQuality.medium
+                                                  : FilterQuality.low),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 ),
-                              ),
+                                if (_zoomScale > 1.01)
+                                  Positioned(
+                                    top: 10,
+                                    right: 10,
+                                    child: GestureDetector(
+                                      onTap: _resetZoom,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 10, vertical: 4),
+                                        decoration: BoxDecoration(
+                                          color: Colors.black
+                                              .withValues(alpha: 0.65),
+                                          borderRadius: BorderRadius.circular(
+                                              Md3eRadius.full),
+                                        ),
+                                        child: Text(
+                                          '${(_zoomScale * 100).round()}%',
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w500,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                              ],
                             )
                           : _ConnectingStage(mode: cfg.mode),
         ),
@@ -163,13 +224,6 @@ class _EcoRecordingStage extends StatelessWidget {
     return ValueListenableBuilder<TelemetrySnapshot>(
       valueListenable: controller.telemetryNotifier,
       builder: (context, telemetry, _) {
-        final resText = telemetry.videoWidth > 0
-            ? '${telemetry.videoWidth}×${telemetry.videoHeight}'
-            : '—';
-        final fpsText = telemetry.currentFps > 0
-            ? '${telemetry.currentFps.toStringAsFixed(0)} FPS'
-            : '${config.fps} FPS';
-
         return Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -177,22 +231,14 @@ class _EcoRecordingStage extends StatelessWidget {
               Text(
                 formatDurationMs(telemetry.elapsedMs),
                 style: Md3eTypography.emphasizedDisplaySmall(context).copyWith(
-                  fontSize: 48,
+                  fontSize: 44,
                   color: telemetry.isRecording ? cs.error : cs.onSurface,
                   fontFeatures: Md3eTypography.tabular,
                 ),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               Text(
-                '$resText  $fpsText  ${formatBytes(telemetry.fileSizeBytes)}  дропы: ${telemetry.droppedFrames}',
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: cs.onSurfaceVariant,
-                      fontFeatures: Md3eTypography.tabular,
-                    ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Превью приостановлено на время записи',
+                'Превью отключено на время записи',
                 style: Theme.of(context)
                     .textTheme
                     .bodySmall
@@ -243,12 +289,28 @@ class _ConnectingStage extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Center(
-      child: Text(
-        mode == CaptureMode.window ? 'Ожидание кадра окна' : 'Ожидание кадра',
-        style: Theme.of(context)
-            .textTheme
-            .bodyMedium
-            ?.copyWith(color: cs.onSurfaceVariant),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 22,
+            height: 22,
+            child: CircularProgressIndicator(
+              strokeWidth: 2.2,
+              color: cs.primary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            mode == CaptureMode.window
+                ? 'Подключение к окну...'
+                : 'Подключение превью...',
+            style: Theme.of(context)
+                .textTheme
+                .bodySmall
+                ?.copyWith(color: cs.onSurfaceVariant),
+          ),
+        ],
       ),
     );
   }

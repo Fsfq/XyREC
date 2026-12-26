@@ -129,6 +129,10 @@ impl WgcCapture {
                     if let Ok(src_tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() } {
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                         unsafe { src_tex.GetDesc(&mut desc) };
+                        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                            let _ = frame.Close();
+                            return Ok(());
+                        }
                         let w = desc.Width.max(16);
                         let h = desc.Height.max(16);
 
@@ -198,6 +202,13 @@ impl WgcCapture {
                                 {
                                     if let Ok(mut guard) = cb_state.lock() {
                                         guard.pool_size = new_size;
+                                        guard.slots = [None, None, None];
+                                        guard.sizes = [(
+                                            new_size.Width.max(16) as u32,
+                                            new_size.Height.max(16) as u32,
+                                        ); 3];
+                                        guard.write_idx = 0;
+                                        guard.read_idx = None;
                                     }
                                 }
                             }

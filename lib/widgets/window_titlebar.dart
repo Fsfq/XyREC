@@ -50,15 +50,29 @@ class RecXWindowTitleBar extends StatelessWidget {
                       child: RepaintBoundary(
                         child: ValueListenableBuilder<TelemetrySnapshot>(
                           valueListenable: controller.telemetryNotifier,
-                          builder: (ctx, tel, _) => Text(
-                            '${tel.processCpuPct.toStringAsFixed(1)}% CPU   ${tel.processRamMb.toStringAsFixed(0)} МБ   ${tel.diskFreeGb.toStringAsFixed(1)} ГБ свободно',
-                            overflow: TextOverflow.ellipsis,
-                            maxLines: 1,
-                            style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
-                                  color: cs.onSurfaceVariant,
-                                  fontFeatures: Md3eTypography.tabular,
-                                ),
-                          ),
+                          builder: (ctx, tel, _) {
+                            final cfg = controller.config;
+                            final recInfo = tel.isActive
+                                ? [
+                                    if (tel.currentFps > 0)
+                                      '${tel.currentFps.toStringAsFixed(0)} FPS',
+                                    formatBytes(tel.fileSizeBytes),
+                                    if (tel.droppedFrames > 0)
+                                      '${tel.droppedFrames} дроп',
+                                  ].join('   ')
+                                : cfg.mode == CaptureMode.audioOnly
+                                    ? '${cfg.audioOnlyFormat == AudioOnlyFormat.wav ? 'WAV' : 'AAC'} ${cfg.audioBitrateKbps}к'
+                                    : '${cfg.fps} FPS   ${cfg.codec.name.toUpperCase()}   ${(cfg.bitrateKbps / 1000).toStringAsFixed(0)} Мбит/с';
+                            return Text(
+                              '$recInfo   |   ${tel.processCpuPct.toStringAsFixed(1)}% CPU   ${tel.processRamMb.toStringAsFixed(0)} МБ   ${tel.diskFreeGb.toStringAsFixed(1)} ГБ',
+                              overflow: TextOverflow.ellipsis,
+                              maxLines: 1,
+                              style: Theme.of(ctx).textTheme.labelSmall?.copyWith(
+                                    color: cs.onSurfaceVariant,
+                                    fontFeatures: Md3eTypography.tabular,
+                                  ),
+                            );
+                          },
                         ),
                       ),
                     ),

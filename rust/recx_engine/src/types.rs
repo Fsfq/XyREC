@@ -156,6 +156,22 @@ pub struct RecordingConfig {
     pub region_y: i32,
     pub region_w: u32,
     pub region_h: u32,
+    #[serde(default)]
+    pub experimental_micro_fmp4: bool,
+    #[serde(default)]
+    pub replay_mode: bool,
+    #[serde(default = "default_replay_sec")]
+    pub replay_buffer_sec: u32,
+    #[serde(default = "default_replay_vk")]
+    pub hotkey_replay_vk: u32,
+}
+
+fn default_replay_sec() -> u32 {
+    70
+}
+
+fn default_replay_vk() -> u32 {
+    0x77
 }
 
 impl Default for RecordingConfig {
@@ -180,7 +196,7 @@ impl Default for RecordingConfig {
             audio_bitrate_kbps: 192,
             audio_only_format: AudioOnlyFormat::M4a,
             output_dir: String::new(),
-            eco_preview_during_record: true,
+            eco_preview_during_record: false,
             theme_seed: 0xFF6750A4,
             dark_mode: true,
             expressive_motion: true,
@@ -203,6 +219,10 @@ impl Default for RecordingConfig {
             region_y: 0,
             region_w: 1280,
             region_h: 720,
+            experimental_micro_fmp4: false,
+            replay_mode: false,
+            replay_buffer_sec: 70,
+            hotkey_replay_vk: 0x77,
         }
     }
 }

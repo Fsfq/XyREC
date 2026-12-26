@@ -18,23 +18,10 @@ class SettingsScreen extends StatelessWidget {
     final src = controller.sources;
     final locked = controller.telemetry.isActive;
 
-    return Align(
-      alignment: Alignment.topCenter,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 820),
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(24, 16, 24, 28),
-          children: [
-            Text(
-              'Настройки',
-              style: Md3eTypography.emphasizedHeadlineSmall(context),
-            ),
-            const SizedBox(height: 16),
-
-            _SettingsCard(
-              icon: Icons.videocam_rounded,
-              title: 'Видео и кодирование',
-              children: [
+    final videoCard = _SettingsCard(
+      icon: Icons.videocam_rounded,
+      title: 'Видео и кодирование',
+      children: [
                 _SwitchRow(
                   title: 'Аппаратный GPU-энкодер',
                   subtitle: 'D3D11 VideoProcessor BGRA→NV12 без нагрузки на CPU',
@@ -78,15 +65,6 @@ class SettingsScreen extends StatelessWidget {
                   enabled: true,
                   onChanged: (v) => controller
                       .updateConfig(cfg.copyWith(minimizeOnRecord: v)),
-                ),
-                const Divider(height: 20),
-                _SwitchRow(
-                  title: 'Экспрессивные пружины',
-                  subtitle: 'Упругая физика анимаций интерфейса',
-                  value: cfg.expressiveMotion,
-                  enabled: true,
-                  onChanged: (v) => controller
-                      .updateConfig(cfg.copyWith(expressiveMotion: v)),
                 ),
                 const Divider(height: 20),
                 Row(
@@ -175,7 +153,7 @@ class SettingsScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: 14),
                 Text(
-                  'Управление битрейтом (VCN / HW)',
+                  'Управление битрейтом (GPU / HW)',
                   style: Theme.of(context)
                       .textTheme
                       .labelMedium
@@ -295,6 +273,45 @@ class SettingsScreen extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 6),
+                _SwitchRow(
+                  title: 'Режим «Удачный кадр»',
+                  subtitle:
+                      'Пишет кольцо последних ${cfg.replayBufferSec} сек, старое удаляет, сохраняет по F8',
+                  value: cfg.replayMode,
+                  enabled: !locked && cfg.codec != VideoCodec.av1,
+                  onChanged: (v) => controller.updateConfig(
+                    cfg.copyWith(replayMode: v),
+                  ),
+                ),
+                if (cfg.replayMode) ...[
+                  const SizedBox(height: 6),
+                  Md3eConnectedButtonGroup<int>(
+                    enabled: !locked,
+                    height: 36,
+                    selected: cfg.replayBufferSec,
+                    onSelected: (sec) => controller.updateConfig(
+                      cfg.copyWith(replayBufferSec: sec),
+                    ),
+                    options: const [
+                      ConnectedGroupOption(value: 30, label: '30 сек'),
+                      ConnectedGroupOption(value: 70, label: '70 сек'),
+                      ConnectedGroupOption(value: 120, label: '120 сек'),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 6),
+                _SwitchRow(
+                  title: 'Движок micro-fMP4 (тест)',
+                  subtitle: cfg.codec == VideoCodec.av1
+                      ? 'Для AV1 пока используется IMFSinkWriter'
+                      : '4× NV12, меньше ОЗУ и CPU, сон GPU-энкодера на статике, краш-сейф',
+                  value: cfg.experimentalMicroFmp4,
+                  enabled: !locked && cfg.codec != VideoCodec.av1,
+                  onChanged: (v) => controller.updateConfig(
+                    cfg.copyWith(experimentalMicroFmp4: v),
+                  ),
+                ),
+                const SizedBox(height: 6),
                 Text(
                   'Интервал ключевых кадров (GOP)',
                   style: Theme.of(context)
@@ -315,15 +332,13 @@ class SettingsScreen extends StatelessWidget {
                     ConnectedGroupOption(value: 4, label: '4 сек'),
                   ],
                 ),
-              ],
-            ),
+      ],
+    );
 
-            const SizedBox(height: 14),
-
-            _SettingsCard(
-              icon: Icons.headphones_rounded,
-              title: 'Аудиоустройства',
-              children: [
+    final audioCard = _SettingsCard(
+      icon: Icons.headphones_rounded,
+      title: 'Аудиоустройства',
+      children: [
                 _DevicePickerRow(
                   label: 'Системный звук',
                   devices: src.outputDevices,
@@ -372,15 +387,13 @@ class SettingsScreen extends StatelessWidget {
                     ConnectedGroupOption(value: 192, label: '192 кбит/с'),
                   ],
                 ),
-              ],
-            ),
+      ],
+    );
 
-            const SizedBox(height: 14),
-
-            _SettingsCard(
-              icon: Icons.folder_rounded,
-              title: 'Сохранение и клавиши',
-              children: [
+    final storageCard = _SettingsCard(
+      icon: Icons.folder_rounded,
+      title: 'Сохранение и клавиши',
+      children: [
                 Row(
                   children: [
                     Expanded(
@@ -414,20 +427,63 @@ class SettingsScreen extends StatelessWidget {
                   spacing: 10,
                   runSpacing: 8,
                   children: [
+                    _HotkeyBadge(keys: 'F8', label: 'Удачный кадр'),
                     _HotkeyBadge(keys: 'F9', label: 'Старт / Стоп'),
                     _HotkeyBadge(keys: 'F10', label: 'Пауза'),
                     _HotkeyBadge(keys: 'F11', label: 'Скриншот PNG'),
                   ],
                 ),
+      ],
+    );
+
+    final updateCard = _UpdateCard(controller: controller);
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final twoCol = constraints.maxWidth >= 820;
+        return SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                'Настройки',
+                style: Md3eTypography.emphasizedHeadlineSmall(context),
+              ),
+              const SizedBox(height: 16),
+              if (twoCol)
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: videoCard),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          audioCard,
+                          const SizedBox(height: 14),
+                          storageCard,
+                          const SizedBox(height: 14),
+                          updateCard,
+                        ],
+                      ),
+                    ),
+                  ],
+                )
+              else ...[
+                videoCard,
+                const SizedBox(height: 14),
+                audioCard,
+                const SizedBox(height: 14),
+                storageCard,
+                const SizedBox(height: 14),
+                updateCard,
               ],
-            ),
-
-            const SizedBox(height: 16),
-
-            _UpdateCard(controller: controller),
-          ],
-        ),
-      ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
@@ -600,7 +656,6 @@ class _SettingsCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: cs.surfaceContainerLow,
         borderRadius: BorderRadius.circular(Md3eRadius.large),
-        border: Border.all(color: cs.outlineVariant),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -695,7 +750,7 @@ class _GpuPickerRow extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Text(
-          'GPU-адаптер (VCN / NVENC / QSV)',
+          'GPU-адаптер',
           style: Theme.of(context)
               .textTheme
               .labelMedium
@@ -773,34 +828,37 @@ class _DevicePickerRow extends StatelessWidget {
               ?.copyWith(color: cs.onSurfaceVariant),
         ),
         const SizedBox(height: 6),
-        Container(
-          height: 44,
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            color: cs.surfaceContainerHigh,
-            borderRadius: BorderRadius.circular(Md3eRadius.large),
-          ),
-          child: DropdownButtonHideUnderline(
-            child: DropdownButton<String>(
-              value: effectiveVal,
-              isExpanded: true,
-              dropdownColor: cs.surfaceContainerHighest,
+        Opacity(
+          opacity: enabled ? 1.0 : 0.45,
+          child: Container(
+            height: 44,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHigh,
               borderRadius: BorderRadius.circular(Md3eRadius.large),
-              items: [
-                const DropdownMenuItem(
-                  value: '',
-                  child: Text('Системное устройство по умолчанию'),
-                ),
-                for (final d in devices)
-                  DropdownMenuItem(
-                    value: d.id,
-                    child: Text(
-                      d.isDefault ? '${d.name} (По умолчанию)' : d.name,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                value: effectiveVal,
+                isExpanded: true,
+                dropdownColor: cs.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(Md3eRadius.large),
+                items: [
+                  const DropdownMenuItem(
+                    value: '',
+                    child: Text('Системное устройство по умолчанию'),
                   ),
-              ],
-              onChanged: enabled ? (v) => onChanged(v ?? '') : null,
+                  for (final d in devices)
+                    DropdownMenuItem(
+                      value: d.id,
+                      child: Text(
+                        d.isDefault ? '${d.name} (По умолчанию)' : d.name,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: enabled ? (v) => onChanged(v ?? '') : null,
+              ),
             ),
           ),
         ),

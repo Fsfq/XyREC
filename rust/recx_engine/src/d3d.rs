@@ -22,16 +22,36 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
-    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_TYPE,
+    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
     IWICImagingFactory, WICBitmapEncoderNoCache,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_mta() -> Self {
+        unsafe { Self(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()) }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 
 pub struct D3dContext {
@@ -223,8 +243,16 @@ pub struct GpuVideoConverter {
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-    cached_in_views: std::cell::RefCell<Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorInputView)>>,
+    cached_in_views: std::cell::RefCell<
+        Vec<(
+            usize,
+            ID3D11Texture2D,
+            ID3D11VideoProcessorInputView,
+            Option<DXGI_COLOR_SPACE_TYPE>,
+        )>,
+    >,
     cached_out_view: std::cell::RefCell<Vec<(usize, ID3D11Texture2D, ID3D11VideoProcessorOutputView)>>,
+    last_stream_cs: std::cell::Cell<DXGI_COLOR_SPACE_TYPE>,
 }
 
 impl Drop for GpuVideoConverter {
@@ -270,9 +298,10 @@ impl GpuVideoConverter {
             Numerator: fps.max(1),
             Denominator: 1,
         };
+        const HIGH_RES_SPEED_PIXELS: u64 = 2560 * 1440;
         let prefer_speed = !output_is_nv12
             || fps >= 120
-            || (src_w as u64).saturating_mul(src_h as u64) >= 2560 * 1440;
+            || (src_w as u64).saturating_mul(src_h as u64) >= HIGH_RES_SPEED_PIXELS;
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: rate,
@@ -338,6 +367,7 @@ impl GpuVideoConverter {
                 dst_h,
                 cached_in_views: std::cell::RefCell::new(Vec::with_capacity(4)),
                 cached_out_view: std::cell::RefCell::new(Vec::with_capacity(12)),
+                last_stream_cs: std::cell::Cell::new(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709),
             })
         }
     }
@@ -395,13 +425,13 @@ impl GpuVideoConverter {
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
 
+            let initial_in_cs = if full_range {
+                DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+            } else {
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+            };
             if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
-                let in_cs = if full_range {
-                    DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
-                } else {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
-                };
-                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, in_cs);
+                vc1.VideoProcessorSetStreamColorSpace1(&processor, 0, initial_in_cs);
                 vc1.VideoProcessorSetOutputColorSpace1(
                     &processor,
                     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -419,6 +449,7 @@ impl GpuVideoConverter {
                 dst_h,
                 cached_in_views: std::cell::RefCell::new(Vec::with_capacity(4)),
                 cached_out_view: std::cell::RefCell::new(Vec::with_capacity(12)),
+                last_stream_cs: std::cell::Cell::new(initial_in_cs),
             })
         }
     }
@@ -445,16 +476,28 @@ pub fn blt_convert(
 ) -> windows::core::Result<()> {
     unsafe {
         let src_ptr = windows::core::Interface::as_raw(src_texture) as usize;
-        let in_view = {
+        let (in_view, stream_cs) = {
             let found = conv
                 .cached_in_views
                 .borrow()
                 .iter()
-                .find(|(ptr, _, _)| *ptr == src_ptr)
-                .map(|(_, _, v)| v.clone());
-            if let Some(view) = found {
-                view
+                .find(|(ptr, _, _, _)| *ptr == src_ptr)
+                .map(|(_, _, v, cs)| (v.clone(), *cs));
+            if let Some((view, cs)) = found {
+                (view, cs)
             } else {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                src_texture.GetDesc(&mut desc);
+                let target_cs = match desc.Format {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT => {
+                        Some(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+                    }
+                    DXGI_FORMAT_R10G10B10A2_UNORM => {
+                        Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+                    }
+                    DXGI_FORMAT_NV12 => None,
+                    _ => Some(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709),
+                };
                 let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                     FourCC: 0,
                     ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -477,10 +520,19 @@ pub fn blt_convert(
                 if cache.len() >= 4 {
                     cache.remove(0);
                 }
-                cache.push((src_ptr, src_texture.clone(), v.clone()));
-                v
+                cache.push((src_ptr, src_texture.clone(), v.clone(), target_cs));
+                (v, target_cs)
             }
         };
+
+        if let Some(cs) = stream_cs {
+            if conv.last_stream_cs.get() != cs {
+                if let Ok(vc1) = conv.video_context.cast::<ID3D11VideoContext1>() {
+                    vc1.VideoProcessorSetStreamColorSpace1(&conv.processor, 0, cs);
+                    conv.last_stream_cs.set(cs);
+                }
+            }
+        }
 
         let dst_ptr = windows::core::Interface::as_raw(dst_texture) as usize;
         let out_view = {
@@ -706,6 +758,7 @@ pub fn save_bgra_texture_to_png(
         let mut bgra = Vec::new();
         readback_bgra_tight(d3d, src_bgra, &staging, desc.Width, desc.Height, &mut bgra)?;
 
+        let _com = ComGuard::init_mta();
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let stream = factory.CreateStream()?;
@@ -743,25 +796,33 @@ fn copy_bgra_to_clipboard(width: u32, height: u32, bgra_top_down: &[u8]) {
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
     const CF_DIB_FMT: u32 = 8;
+    let row_bytes = (width as usize) * 4;
+    let expected = row_bytes.saturating_mul(height as usize);
+    if width == 0 || height == 0 || bgra_top_down.len() < expected {
+        return;
+    }
     let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    let total_size = header_size + bgra_top_down.len();
+    let total_size = header_size + expected;
 
     unsafe {
         if OpenClipboard(None).is_err() {
             return;
         }
-        let _ = EmptyClipboard();
+        if EmptyClipboard().is_err() {
+            let _ = CloseClipboard();
+            return;
+        }
         if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total_size) {
             let ptr = GlobalLock(hmem) as *mut u8;
             if !ptr.is_null() {
                 let bih = BITMAPINFOHEADER {
                     biSize: header_size as u32,
                     biWidth: width as i32,
-                    biHeight: -(height as i32),
+                    biHeight: height as i32,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
-                    biSizeImage: bgra_top_down.len() as u32,
+                    biSizeImage: expected as u32,
                     biXPelsPerMeter: 0,
                     biYPelsPerMeter: 0,
                     biClrUsed: 0,
@@ -772,11 +833,15 @@ fn copy_bgra_to_clipboard(width: u32, height: u32, bgra_top_down: &[u8]) {
                     ptr,
                     header_size,
                 );
-                std::ptr::copy_nonoverlapping(
-                    bgra_top_down.as_ptr(),
-                    ptr.add(header_size),
-                    bgra_top_down.len(),
-                );
+                let dst_pixels = ptr.add(header_size);
+                for y in 0..(height as usize) {
+                    let src_y = (height as usize) - 1 - y;
+                    std::ptr::copy_nonoverlapping(
+                        bgra_top_down.as_ptr().add(src_y * row_bytes),
+                        dst_pixels.add(y * row_bytes),
+                        row_bytes,
+                    );
+                }
                 let _ = GlobalUnlock(hmem);
                 if SetClipboardData(CF_DIB_FMT, Some(HANDLE(hmem.0))).is_err() {
                     let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
